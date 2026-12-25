@@ -15,7 +15,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:AppName    = 'Vento'
-$script:AppVersion = '1.9.1'
+$script:AppVersion = '1.10.0'
 
 # App folder ($PSScriptRoot can be empty in exotic hosts)
 $script:AppRoot = $PSScriptRoot
@@ -538,8 +538,925 @@ Sync-AutoStartTarget
 # --- Settings --------------------------------------------------------
 $script:settingsPath = Join-Path $script:AppRoot 'settings.json'
 
+# --- Fan model -------------------------------------------------------
+# Three fan targets: cpu (cpuFanChannel), case (the case group: the headers
+# in caseGroup, default caseFanChannel only, all on one duty) and gpu (an
+# NVIDIA card's own cooler control through LHM). Per manual mode and per
+# target the unit is one of:
+#   auto - Vento's built-in smart curve for that fan
+#   pct  - a fixed duty %
+#   rpm  - a target speed, held by a closed loop on the fan's tach
+# Auto mode runs every fan on the smart curves. Fans stop only in Quiet
+# (case + GPU, while cool); the CPU fan never stops.
+# Everything in this block is free of UI and of the sensor library: the
+# settings code and the UI use it from here, the worker runspace re-creates
+# it from $sync.FanLogic, and the test harness cuts it out between the
+# markers. Hardware is reached only through the .Control.SetSoftware /
+# .Control.SetDefault / .Value members of the objects handed in.
+# >>> fan-logic
+$script:fanLogic = {
+    $FanTargets = @('cpu', 'case', 'gpu')
+    $FanModes = @('quiet', 'normal', 'performance')
+    $FanCurveTemps = @(40, 55, 70, 80)
+    # duty steps of the calibration ramp, held 3 s each (first 8 s, last 6 s)
+    $FanCalSteps = @(0, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 100)
+    # A ramp that starts at 0% first waits for the fan to read 0 RPM three
+    # times over 3 s: a fan coasting down from full speed can take 15 s or
+    # more. After 25 s without a stop the run goes on, and that fan gets no
+    # trusted start duty (it keeps start 32, the uncalibrated 35% floor).
+    $FanCalStopMs = 3000
+    $FanCalStopMaxMs = 25000
+    $FanCalNoStopStart = 32
+    # Quiet stop acts on the mean of the last 10 s of the fan's temperature
+    # (Ryzen Tctl jumps by several degrees in single readings), and a fan
+    # rests or runs for at least 60 s before it changes again - unless the
+    # reading is gone or 10 C past the stop point, then it runs at once.
+    $FanQuietAvgMs = 10000
+    $FanQuietMinMs = 60000
+    # Stall guard for % duty (RPM targets have their own fault check): a fan
+    # whose tach reads 0 for 10 s while it is driven at or above its floor
+    # gets a floor 5 points higher, up to 60%, kept in fanCal.<target>.floorMin.
+    $FanStallMs = 10000
+    $FanStallStep = 5
+    $FanStallMax = 60
+    # A fan that follows a temperature goes back to the hardware after this
+    # long without a reading.
+    $FanLostMs = 10000
+
+    function Get-FanClamp([double]$v, [double]$lo, [double]$hi) {
+        if ($v -lt $lo) { return $lo }
+        if ($v -gt $hi) { return $hi }
+        return $v
+    }
+    # Round half up: [math]::Round rounds half to even, which would let a
+    # 5-point slew step land as 4 or 6 points on the chip.
+    function Get-FanRound([double]$v) { return [int][math]::Floor($v + 0.5) }
+
+    # Settings keys. The 1.9.1 keys stay the storage of the values they always
+    # held (case % per mode, CPU % in Performance, the case curve's %), so
+    # old files, profiles, the API and the old panels keep working with no
+    # second copy to keep in step. Everything new is fan_<mode>_<target>_*
+    # and curve_<target>_*. Readers and writers go through these four.
+    function Get-FanPctKey([string]$mode, [string]$target) {
+        if ($target -eq 'case') {
+            if ($mode -eq 'quiet') { return 'quietCase' }
+            if ($mode -eq 'normal') { return 'normalCase' }
+            if ($mode -eq 'performance') { return 'perfCase' }
+        }
+        if ($mode -eq 'performance' -and $target -eq 'cpu') { return 'perfCpu' }
+        return ('fan_{0}_{1}_pct' -f $mode, $target)
+    }
+    function Get-FanRpmKey([string]$mode, [string]$target) { return ('fan_{0}_{1}_rpm' -f $mode, $target) }
+    function Get-FanUnitKey([string]$mode, [string]$target) {
+        if ($mode -eq 'curve') { return ('curve_{0}_unit' -f $target) }
+        return ('fan_{0}_{1}_unit' -f $mode, $target)
+    }
+    # Curve mode: four points per target at 40/55/70/80 deg C, in the
+    # target's unit; the case curve's % points are the old curve40..80.
+    function Get-FanCurveKey([string]$target, [string]$unit, [int]$temp) {
+        if ($unit -eq 'pct' -and $target -eq 'case') { return ('curve{0}' -f $temp) }
+        return ('curve_{0}_{1}{2}' -f $target, $unit, $temp)
+    }
+
+    # Defaults of the new keys only. A 1.9.1 file therefore keeps its exact
+    # behaviour for what it set (case %, Performance CPU %, case curve) and
+    # takes Vento's curves where it used to hand over to the BIOS (CPU fan
+    # in Quiet/Normal/Curve) or to the card (GPU everywhere). The RPM values
+    # are only starting points until the fans are calibrated.
+    function Get-FanDefaults {
+        $pct = @{ quiet = @{ cpu = 35; gpu = 35 }; normal = @{ cpu = 45; gpu = 45 }; performance = @{ gpu = 80 } }
+        $rpm = @{ quiet       = @{ cpu = 800;  case = 600;  gpu = 1000 }
+                  normal      = @{ cpu = 1100; case = 900;  gpu = 1400 }
+                  performance = @{ cpu = 1600; case = 1400; gpu = 2200 } }
+        $d = @{}
+        foreach ($m in $FanModes) {
+            foreach ($t in $FanTargets) {
+                $u = 'auto'
+                if ($t -eq 'case') { $u = 'pct' }
+                elseif ($t -eq 'cpu' -and $m -eq 'performance') { $u = 'pct' }
+                $d[(Get-FanUnitKey $m $t)] = $u
+                $pk = Get-FanPctKey $m $t
+                if ($pk -like 'fan_*') { $d[$pk] = [int]$pct[$m][$t] }
+                $d[(Get-FanRpmKey $m $t)] = [int]$rpm[$m][$t]
+            }
+        }
+        $cPct = @{ cpu = @(35, 45, 70, 100); gpu = @(30, 45, 70, 100) }
+        $cRpm = @{ cpu = @(800, 1100, 1500, 2000); case = @(500, 800, 1200, 1700); gpu = @(1000, 1400, 2000, 2600) }
+        foreach ($t in $FanTargets) {
+            $d[(Get-FanUnitKey 'curve' $t)] = $(if ($t -eq 'case') { 'pct' } else { 'auto' })
+            for ($i = 0; $i -lt 4; $i++) {
+                $tc = $FanCurveTemps[$i]
+                if ($t -ne 'case') { $d[(Get-FanCurveKey $t 'pct' $tc)] = [int]$cPct[$t][$i] }
+                $d[(Get-FanCurveKey $t 'rpm' $tc)] = [int]$cRpm[$t][$i]
+            }
+        }
+        $d.caseGroup = @()          # header names; empty = caseFanChannel only (filled in on load)
+        $d.quietStopBelow = 50      # Quiet: case fans on Auto may stop below this (deg C), resume 5 C higher
+        $d.quietHoldAt = 60         # Quiet: case fans on Auto step up slowly while warmer than this (deg C)
+        $d.fanCal = @{}             # per target: startDuty, minRpm, maxRpm, ts (from "Calibrate fans"); floorMin (stall guard)
+        return $d
+    }
+
+    function Get-FanField($o, [string]$name) {
+        if ($null -eq $o) { return $null }
+        if ($o -is [hashtable]) { return $o[$name] }
+        $p = $o.PSObject.Properties[$name]
+        if ($null -ne $p) { return $p.Value }
+        return $null
+    }
+    # A number from a settings value, or $null for anything else: empty or
+    # blank text, true/false, NaN, infinity, a list. Text is read with the
+    # invariant culture (a JSON file always uses '.').
+    function ConvertTo-FanNumber($v) {
+        if ($null -eq $v -or $v -is [bool]) { return $null }
+        $n = 0.0
+        if ($v -is [string]) {
+            if (-not [double]::TryParse($v.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $null }
+        } elseif ($v -is [ValueType]) {
+            try { $n = [double]$v } catch { return $null }
+        } else { return $null }
+        if ([double]::IsNaN($n) -or [double]::IsInfinity($n)) { return $null }
+        return $n
+    }
+    # One calibration entry, or $null when it holds nothing usable. The
+    # measured part (startDuty, minRpm, maxRpm, ts) is kept only whole and
+    # plausible; floorMin (set by the stall guard) stands on its own.
+    function ConvertTo-FanCal($e) {
+        if ($null -eq $e) { return $null }
+        $o = @{}
+        $fm = ConvertTo-FanNumber (Get-FanField $e 'floorMin')
+        if ($null -ne $fm -and $fm -gt 0) { $o.floorMin = [int](Get-FanClamp (Get-FanRound $fm) 1 $FanStallMax) }
+        $sd = ConvertTo-FanNumber (Get-FanField $e 'startDuty')
+        $lo = ConvertTo-FanNumber (Get-FanField $e 'minRpm')
+        $hi = ConvertTo-FanNumber (Get-FanField $e 'maxRpm')
+        $ts = [string](Get-FanField $e 'ts')
+        if ($null -ne $sd -and $null -ne $lo -and $null -ne $hi -and $ts -and
+            $sd -ge 0 -and $sd -le 100 -and $hi -gt 0 -and $hi -le 20000 -and $lo -ge 0 -and $lo -le $hi) {
+            $o.startDuty = [int]$sd; $o.minRpm = [int]$lo; $o.maxRpm = [int]$hi; $o.ts = $ts
+        }
+        if ($o.Count -eq 0) { return $null }
+        return $o
+    }
+    function Test-FanCal($cal) { return [bool]($null -ne $cal -and [string]$cal.ts -and [int]$cal.maxRpm -gt 0) }
+
+    # Validation of the new keys, field by field: a junk value (empty text,
+    # text that is not a number, true/false) falls back to its default and
+    # takes nothing else with it.
+    function Repair-FanSettings($s) {
+        $def = Get-FanDefaults
+        foreach ($k in @($def.Keys)) {
+            if (@('caseGroup', 'quietStopBelow', 'quietHoldAt', 'fanCal') -contains $k) { continue }
+            $v = $s[$k]
+            if ($k -like '*_unit') {
+                $u = ([string]$v).ToLowerInvariant()
+                if (@('auto', 'pct', 'rpm') -notcontains $u) { $u = [string]$def[$k] }
+                $s[$k] = $u
+                continue
+            }
+            $n = ConvertTo-FanNumber $v
+            if ($null -eq $n) { $n = [double]$def[$k] }
+            $hi = $(if ($k -like '*rpm*') { 10000 } else { 100 })
+            $s[$k] = Get-FanRound (Get-FanClamp $n 0 $hi)
+        }
+        $cpuCh = [string]$s.cpuFanChannel
+        $names = @(@($s.caseGroup) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_).Trim() } |
+                   Where-Object { $_ -and $_.Length -le 40 -and $_ -ne $cpuCh } | Select-Object -Unique -First 8)
+        if ($names.Count -eq 0) { $names = @([string]$s.caseFanChannel) }
+        $s.caseGroup = $names
+        $q = ConvertTo-FanNumber $s.quietStopBelow
+        if ($null -eq $q) { $q = [double]$def.quietStopBelow }
+        $s.quietStopBelow = Get-FanRound (Get-FanClamp $q 35 70)
+        $h = ConvertTo-FanNumber $s.quietHoldAt
+        if ($null -eq $h) { $h = [double]$def.quietHoldAt }
+        $s.quietHoldAt = Get-FanRound (Get-FanClamp $h 40 85)
+        $cal = @{}
+        foreach ($t in $FanTargets) {
+            $c = ConvertTo-FanCal (Get-FanField $s.fanCal $t)
+            if ($c) { $cal[$t] = $c }
+        }
+        $s.fanCal = $cal
+    }
+
+    # Vento's smart curves (Auto mode, and any fan whose unit is 'auto'):
+    # deg C -> duty %. The CPU cooler follows the CPU, the graphics card its
+    # own GPU, the case group the hotter of the two. Every point is lifted to
+    # the fan's floor (Get-FanFloor), so the GPU's 0 at 50 C means "the card's
+    # minimum" and no fan ever stops outside Quiet.
+    function Get-FanSmartPoints([string]$target) {
+        if ($target -eq 'cpu') { return ,@(@(45, 35), @(60, 45), @(72, 70), @(85, 100)) }
+        if ($target -eq 'gpu') { return ,@(@(50, 0), @(65, 50), @(75, 75), @(83, 100)) }
+        return ,@(@(40, 35), @(60, 50), @(75, 80), @(85, 100))
+    }
+    function Get-CurvePoint([double]$t, $pts) {
+        $n = @($pts).Count
+        if ($t -le $pts[0][0]) { return [double]$pts[0][1] }
+        if ($t -ge $pts[$n - 1][0]) { return [double]$pts[$n - 1][1] }
+        for ($i = 0; $i -lt $n - 1; $i++) {
+            if ($t -le $pts[$i + 1][0]) {
+                $f = ($t - $pts[$i][0]) / ($pts[$i + 1][0] - $pts[$i][0])
+                return [double]$pts[$i][1] + ($pts[$i + 1][1] - $pts[$i][1]) * $f
+            }
+        }
+        return [double]$pts[$n - 1][1]
+    }
+    function Get-FanTargetTemp([string]$target, $cpuT, $gpuT) {
+        if ($target -eq 'cpu') { return $cpuT }
+        if ($target -eq 'gpu') { return $gpuT }
+        if ($null -eq $cpuT) { return $gpuT }
+        if ($null -eq $gpuT) { return $cpuT }
+        return [math]::Max([double]$cpuT, [double]$gpuT)
+    }
+
+    # Lowest duty a running fan gets. Calibrated: the measured start duty
+    # (found ramping up from a standstill) + 3 points of margin. Until then
+    # 35% for the board headers - the case hub stalls at 20% on the first
+    # rig this ran on. The card's floor is its own minimum level (NvAPI's
+    # CurrentMinLevel, LHM's MinSoftwareValue), and at least 30%. The 1.9.1 hard
+    # floors stay: CPU fan >= 30%, case hub >= 20%. A floor the stall guard
+    # raised (cal.floorMin) beats all of these, calibrated or not.
+    function Get-FanFloor([string]$target, $cal, [double]$ctlMin) {
+        $start = $null
+        if (Test-FanCal $cal) { $start = [int]$cal.startDuty + 3 }
+        $fm = 0
+        $v = ConvertTo-FanNumber (Get-FanField $cal 'floorMin')
+        if ($null -ne $v) { $fm = [int]$v }
+        if ($target -eq 'gpu') {
+            # a card can turn at 20% during the ramp and still not hold it (its
+            # fans then stop and restart every few seconds): 30% at least
+            if ($null -eq $start -or $start -lt 30) { $start = 30 }
+            return [int](Get-FanClamp ([math]::Max([math]::Max([math]::Ceiling($ctlMin), $start), $fm)) 0 100)
+        }
+        if ($null -eq $start) { $start = 35 }
+        $hard = 20
+        if ($target -eq 'cpu') { $hard = 30 }
+        return [int](Get-FanClamp ([math]::Max([math]::Max($hard, $start), $fm)) 0 100)
+    }
+
+    # A CPU/GPU temperature the fans may follow, else $null. Without driver
+    # access the sensor library reports 0 instead of nothing, and a 0 would
+    # keep the fans at their floor and the temperature guard asleep.
+    function Get-FanTempOk($v) {
+        $n = ConvertTo-FanNumber $v
+        if ($null -eq $n -or $n -le 0 -or $n -ge 125) { return $null }
+        return [math]::Round($n, 1)
+    }
+    # Which board header is the CPU fan and which the case fan, by name. A
+    # configured name that exists wins; 'none' leaves that role to the BIOS.
+    # Without a match: boards with numbered headers only take the first ones
+    # found, boards with named headers go by the name. A pump, an optional or
+    # a second CPU header is never picked, and with no fitting name the role
+    # stays with the BIOS.
+    function Select-FanHeaders($names, [string]$cpuWant, [string]$caseWant) {
+        $all = @(@($names) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $r = @{ Cpu = $null; Case = $null }
+        if ($all -contains $cpuWant) { $r.Cpu = $cpuWant }
+        if ($all -contains $caseWant -and $caseWant -ne $r.Cpu) { $r.Case = $caseWant }
+        $needCpu = ($null -eq $r.Cpu -and $cpuWant -ne 'none')
+        $needCase = ($null -eq $r.Case -and $caseWant -ne 'none')
+        if (@($all | Where-Object { $_ -notmatch '^(Fan|Fan Control|Control)? ?#?\d+$' }).Count -eq 0) {
+            if ($needCpu) { $r.Cpu = $all | Where-Object { $_ -ne $r.Case } | Select-Object -First 1 }
+            if ($needCase) { $r.Case = $all | Where-Object { $_ -ne $r.Cpu } | Select-Object -First 1 }
+            return $r
+        }
+        $safe = @($all | Where-Object { $_ -notmatch 'pump|aio|water|w_|opt' })
+        if ($needCpu) { $r.Cpu = $safe | Where-Object { $_ -match '^CPU' -and $_ -notmatch '#?[2-9]\b' -and $_ -ne $r.Case } | Select-Object -First 1 }
+        if ($needCase) { $r.Case = $safe | Where-Object { $_ -match '^(Chassis|System|Case)' -and $_ -ne $r.Cpu } | Select-Object -First 1 }
+        return $r
+    }
+
+    # Quiet stop with 5 C of hysteresis: stops below 'below', runs again at
+    # 'below' + 5. No reading means run.
+    function Step-QuietStop([bool]$stopped, $temp, [double]$below) {
+        if ($null -eq $temp) { return $false }
+        if ($stopped) { return ([double]$temp -lt ($below + 5)) }
+        return ([double]$temp -lt $below)
+    }
+    # The temperature Quiet stop acts on: the mean of this target's readings
+    # over the last FanQuietAvgMs (at least the newest one), or $null when
+    # there is no reading now. Also advances the target's clocks: QClock for
+    # the window, QSince = time since its last rest/run change. Runs on every
+    # pass in every mode, so the window is already full on entering Quiet.
+    function Get-FanQuietTemp($st, $temp, [int]$dtMs) {
+        if ($null -eq $st.QT) {
+            $st.QT = New-Object 'System.Collections.Generic.List[double]'
+            $st.QV = New-Object 'System.Collections.Generic.List[double]'
+        }
+        $dt = [double][math]::Max(0, $dtMs)
+        $st.QClock += $dt; $st.QSince += $dt
+        if ($null -ne $temp) { $st.QT.Add($st.QClock); $st.QV.Add([double]$temp) }
+        while ($st.QT.Count -gt 1 -and ($st.QClock - $st.QT[0]) -ge $FanQuietAvgMs) { $st.QT.RemoveAt(0); $st.QV.RemoveAt(0) }
+        if ($null -eq $temp -or $st.QV.Count -eq 0) { return $null }
+        $sum = 0.0
+        foreach ($x in $st.QV) { $sum += $x }
+        return $sum / $st.QV.Count
+    }
+    # Quiet stop for one target: Step-QuietStop on the smoothed temperature,
+    # held back until the fan has rested or run FanQuietMinMs - except that
+    # it runs at once with no reading or 10 C past the stop point.
+    function Step-FanQuiet($st, $temp, [double]$below) {
+        $want = Step-QuietStop ([bool]$st.Stopped) $temp $below
+        if ($want -eq [bool]$st.Stopped) { return }
+        $urgent = (-not $want) -and (($null -eq $temp) -or ([double]$temp -ge ($below + 10)))
+        if ($urgent -or $st.QSince -ge $FanQuietMinMs) { $st.Stopped = $want; $st.QSince = 0.0 }
+    }
+
+    # Quiet hold for the case group on Auto: instead of jumping, the duty
+    # walks. Every FanHoldUpMs spent warmer than 'hold' adds FanHoldUp points,
+    # every FanHoldDownMs spent 3 C or more under it takes FanHoldDown off;
+    # in between it stays where it is, so it settles on the lowest speed
+    # that holds the temperature. Starts at the floor, never above 'cap'
+    # (the boost speed); the boost itself still takes over at Boost above.
+    $FanHoldUp = 3; $FanHoldUpMs = 10000; $FanHoldDown = 2; $FanHoldDownMs = 20000
+    function Step-FanHold($st, [double]$temp, [double]$hold, [int]$floor, [int]$cap, [int]$dtMs) {
+        $top = [math]::Max($floor, $cap)
+        if ($null -eq $st.HoldDuty) { $st.HoldDuty = [double]$floor; $st.HoldUpMs = 0; $st.HoldDownMs = 0 }
+        $dt = [math]::Max(0, $dtMs)
+        if ($temp -gt $hold) {
+            $st.HoldDownMs = 0; $st.HoldUpMs += $dt
+            if ($st.HoldUpMs -ge $FanHoldUpMs) { $st.HoldDuty += $FanHoldUp; $st.HoldUpMs = 0 }
+        } elseif ($temp -le ($hold - 3)) {
+            $st.HoldUpMs = 0; $st.HoldDownMs += $dt
+            if ($st.HoldDownMs -ge $FanHoldDownMs) { $st.HoldDuty -= $FanHoldDown; $st.HoldDownMs = 0 }
+        } else { $st.HoldUpMs = 0; $st.HoldDownMs = 0 }
+        $st.HoldDuty = Get-FanClamp ([double]$st.HoldDuty) $floor $top
+        return @{ Kind = 'duty'; Duty = (Get-FanRound $st.HoldDuty); Unit = 'auto'; Slew = $false }
+    }
+
+    # Rate limit for curve-driven duty: at most 'rate' points per second.
+    # dt is capped at 1 s so a late tick can never make a bigger jump.
+    function Step-Slew([double]$cur, [double]$want, [double]$dtMs, [double]$rate) {
+        $max = $rate * [math]::Min(1000.0, [math]::Max(0.0, $dtMs)) / 1000.0
+        if ($want -gt $cur + $max) { return $cur + $max }
+        if ($want -lt $cur - $max) { return $cur - $max }
+        return $want
+    }
+
+    # One step of the RPM loop, PI in velocity form, run on each fresh tach
+    # reading (about once a second). rpmPerPt = RPM one duty point buys near
+    # the operating point. Deadband +-3% (at least 20 RPM) so tach jitter
+    # does not make the fan hunt; at most 4 points per step; [floor..100].
+    function Step-FanPI([double]$duty, [double]$target, [double]$rpm, $prevErr, [double]$rpmPerPt, [double]$floor) {
+        $err = $target - $rpm
+        $band = [math]::Max(0.03 * $target, 20)
+        if ([math]::Abs($err) -le $band) { return @{ Duty = $duty; Err = $err } }
+        if ($rpmPerPt -lt 1) { $rpmPerPt = 1 }
+        $dErr = 0.0
+        if ($null -ne $prevErr) { $dErr = $err - [double]$prevErr }
+        $du = (0.5 * $err + 0.2 * $dErr) / $rpmPerPt
+        $du = Get-FanClamp $du -4 4
+        return @{ Duty = (Get-FanClamp ($duty + $du) $floor 100); Err = $err }
+    }
+    # The RPM loop once the fan has settled on its target. At a fixed duty a
+    # fan keeps its speed, so what still moves is mostly the tach: this looks
+    # at the median of the last FanTrimWin readings and trims by at most 2
+    # points, then waits for a new window. (The fast loop chased short runs
+    # of low readings: 38 -> 52% and back, heard as a surge.)
+    $FanSettleWin = 5; $FanTrimWin = 7
+    function Step-FanTrim([double]$duty, [double]$target, [double]$median, [double]$rpmPerPt, [double]$floor) {
+        $err = $target - $median
+        if ([math]::Abs($err) -le [math]::Max(0.04 * $target, 30)) { return $duty }
+        if ($rpmPerPt -lt 1) { $rpmPerPt = 1 }
+        return (Get-FanClamp ($duty + (Get-FanClamp (0.5 * $err / $rpmPerPt) -2 2)) $floor 100)
+    }
+    # Calibrated fans start an RPM target from the duty the calibration
+    # line predicts, so the loop only has to trim.
+    function Get-FanFeedForward([double]$targetRpm, $cal, [double]$floor) {
+        if (-not (Test-FanCal $cal)) { return $null }
+        $lo = [double]$cal.minRpm; $hi = [double]$cal.maxRpm; $s0 = [double]$cal.startDuty
+        if ($hi -le $lo -or $s0 -ge 100) { return $null }
+        $d = $s0 + ($targetRpm - $lo) / ($hi - $lo) * (100 - $s0)
+        return (Get-FanClamp $d $floor 100)
+    }
+    function Get-FanSlope($cal, [double]$duty, [double]$rpm) {
+        if (Test-FanCal $cal) {
+            $lo = [double]$cal.minRpm; $hi = [double]$cal.maxRpm; $s0 = [double]$cal.startDuty
+            if ($hi -gt $lo -and $s0 -lt 100) { return ($hi - $lo) / (100 - $s0) }
+        }
+        if ($duty -gt 0 -and $rpm -gt 0) { return [math]::Max(5, $rpm / $duty) }
+        return 15
+    }
+
+    # High-temperature guard: trips when the CPU or GPU passes its limit -
+    # every fan then goes back to the motherboard and the graphics card.
+    # Vento takes over again once both are 10 C under their limits for 30 s.
+    function Step-FanGuard([bool]$hold, $cpuT, $gpuT, [double]$cpuMax, [double]$gpuMax, [int]$coolMs, [int]$passMs) {
+        $hot = (($null -ne $cpuT) -and ([double]$cpuT -gt $cpuMax)) -or (($null -ne $gpuT) -and ([double]$gpuT -gt $gpuMax))
+        if (-not $hold) { return @{ Hold = $hot; Trip = $hot; Release = $false; CoolMs = 0 } }
+        $cool = (($null -eq $cpuT) -or ([double]$cpuT -lt ($cpuMax - 10))) -and (($null -eq $gpuT) -or ([double]$gpuT -lt ($gpuMax - 10)))
+        if ($cool) { $coolMs += $passMs } else { $coolMs = 0 }
+        if ($coolMs -ge 30000) { return @{ Hold = $false; Trip = $false; Release = $true; CoolMs = 0 } }
+        return @{ Hold = $true; Trip = $false; Release = $false; CoolMs = $coolMs }
+    }
+
+    # What one target should do now. Kind: hold (keep the last write; no
+    # temperature to follow) | stop | duty | rpm.
+    function Get-FanDesired([string]$mode, [string]$target, $s, $cpuT, $gpuT, [int]$floor, [bool]$stopped, [bool]$boost) {
+        $t = Get-FanTargetTemp $target $cpuT $gpuT
+        $unit = 'auto'
+        if ($mode -ne 'auto') {
+            $u = [string]$s[(Get-FanUnitKey $mode $target)]
+            if (@('auto', 'pct', 'rpm') -contains $u) { $unit = $u }
+        }
+        if ($mode -eq 'quiet') {
+            # boost lifts the case group over everything else, stop included
+            if ($boost -and $target -eq 'case') {
+                return @{ Kind = 'duty'; Duty = [int][math]::Max($floor, [math]::Min(100, [int]$s.boostCase)); Unit = 'pct'; Slew = $false }
+            }
+            # only the case group on Auto rests: a % or RPM value is followed
+            # as set, and the GPU keeps its curve (a handed-back NVIDIA card
+            # did not restart its own fans when warm)
+            if ($stopped -and $target -eq 'case' -and $unit -eq 'auto') { return @{ Kind = 'stop'; Duty = 0; Unit = $unit; Slew = $false } }
+        }
+        if ($unit -eq 'auto') {
+            if ($null -eq $t) { return @{ Kind = 'hold'; Unit = $unit } }
+            $v = Get-CurvePoint ([double]$t) (Get-FanSmartPoints $target)
+            return @{ Kind = 'duty'; Duty = (Get-FanRound ([math]::Max($floor, $v))); Unit = 'auto'; Slew = $true }
+        }
+        if ($mode -eq 'curve') {
+            if ($null -eq $t) { return @{ Kind = 'hold'; Unit = $unit } }
+            $pts = @()
+            foreach ($tc in $FanCurveTemps) { $pts += , @($tc, [double]$s[(Get-FanCurveKey $target $unit $tc)]) }
+            $v = Get-CurvePoint ([double]$t) $pts
+            if ($unit -eq 'rpm') { return @{ Kind = 'rpm'; Rpm = (Get-FanRound $v); Unit = 'rpm' } }
+            return @{ Kind = 'duty'; Duty = (Get-FanRound ([math]::Max($floor, [math]::Min(100, $v)))); Unit = 'pct'; Slew = $true }
+        }
+        if ($unit -eq 'rpm') { return @{ Kind = 'rpm'; Rpm = [int]$s[(Get-FanRpmKey $mode $target)]; Unit = 'rpm' } }
+        return @{ Kind = 'duty'; Duty = [int][math]::Max($floor, [math]::Min(100, [int]$s[(Get-FanPctKey $mode $target)])); Unit = 'pct'; Slew = $false }
+    }
+
+    # Per-target runtime state. Ctls = LHM control sensors driven together,
+    # Tach = the fan input the target is judged by, Min = lowest level the
+    # hardware accepts. Mode/Written mirror what was last sent, because LHM's
+    # setters are change-gated: a write is only issued when it changes
+    # something, and Reset-FanTargets clears the mirror to force one.
+    function New-FanTarget([string]$name, $ctls, $tach, [double]$min) {
+        # QT/QV/QClock/QSince: Quiet stop timing (Get-FanQuietTemp); StallMs,
+        # TachSeen, Raised: the % stall guard (Step-FanStall)
+        return @{ Name = $name; Ctls = @(@($ctls) | Where-Object { $null -ne $_ }); Tach = $tach; Min = $min
+                  Mode = 'none'; Written = -1; Cur = $null; PrevErr = $null; FaultMs = 0; Fault = $false
+                  Stopped = $false; Sig = ''; Kind = 'none'; Unit = 'hardware'; Target = $null; Floor = 0
+                  Limited = $false; MaxRpm = $null; RpmInit = $true
+                  QT = $null; QV = $null; QClock = 0.0; QSince = 1e9; StallMs = 0; TachSeen = $false; Raised = $null
+                  TachW = @(); TachF = $null; TachOk = $null; TachSkip = 0
+                  LoopW = @(); LoopD = @(); Settled = $null; TrimOut = 0; FloorMs = 0; MinRpm = $null; LostMs = 0 }
+    }
+    function Get-FanTachRaw($st) {
+        if ($null -ne $st.Tach -and $null -ne $st.Tach.Value) {
+            $v = [double]$st.Tach.Value
+            if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { return $null }
+            return $v
+        }
+        return $null
+    }
+    # The RPM loop's reading (one call per fresh reading): the raw one, since
+    # the median lags two readings and makes the loop swing. A raw reading
+    # outside 0.6..1.6 x the median or x the last accepted one is suspect:
+    # $null, so the loop holds its duty for that reading instead of
+    # correcting on a stray (a burst of strays can own the median too). Real
+    # speed changes under the loop are a few duty points per step, well
+    # inside the band; a new target empties the window (Step-FanRpm). After
+    # three suspect readings in a row the reading is taken (no lock-out).
+    # 0 passes at once (stall fault).
+    function Get-FanTachLoop($st) {
+        $r = Get-FanTachRaw $st
+        if ($null -eq $r -or $r -le 0) { $st.TachOk = $null; $st.TachSkip = 0; return $r }
+        $ok = $true
+        foreach ($m in @($st.TachF, $st.TachOk)) {
+            if ($null -ne $m -and $m -gt 0 -and ($r -lt 0.6 * $m -or $r -gt 1.6 * $m)) { $ok = $false }
+        }
+        if ($ok -or $st.TachSkip -ge 3) { $st.TachOk = $r; $st.TachSkip = 0; return $r }
+        $st.TachSkip++
+        return $null
+    }
+    # The case hub's tach on this board sends a stray value now and then
+    # (2 to 5 times the real speed, or about 200 RPM) for one or two
+    # readings. Update-FanTach runs once per fresh reading: the median of the
+    # last FanTachWin non-zero readings. A 0 passes at once and empties the
+    # window, so a stop, the stall guard and the RPM fault see it unfiltered.
+    $FanTachWin = 5
+    function Get-FanMedian($vals) {
+        $a = @(@($vals) | Sort-Object)
+        if ($a.Count -eq 0) { return $null }
+        return [double]$a[[int][math]::Floor(($a.Count - 1) / 2)]
+    }
+    function Update-FanTach($st) {
+        $v = Get-FanTachRaw $st
+        if ($null -eq $v) { $st.TachW = @(); $st.TachF = $null; return }
+        if ($v -le 0) { $st.TachW = @(); $st.TachF = 0.0; return }
+        $w = @(@($st.TachW) + $v)
+        if ($w.Count -gt $FanTachWin) { $w = @($w[($w.Count - $FanTachWin)..($w.Count - 1)]) }
+        $st.TachW = $w
+        $st.TachF = Get-FanMedian $w
+    }
+    # The reading control and display use: filtered once Update-FanTach has
+    # run (the worker), else the raw tach (a target nobody has filtered yet).
+    function Get-FanTach($st) {
+        if ($null -ne $st.TachF) { return [double]$st.TachF }
+        return Get-FanTachRaw $st
+    }
+    function Get-FanHwDuty($st) {
+        if ($st.Ctls.Count -gt 0 -and $null -ne $st.Ctls[0].Value) { return [double]$st.Ctls[0].Value }
+        return $null
+    }
+    function Set-FanTargetDuty($st, [int]$v) {
+        if ($st.Ctls.Count -eq 0) { return }
+        $v = [int](Get-FanClamp $v 0 100)
+        if ($st.Mode -eq 'soft' -and $st.Written -eq $v) { return }
+        foreach ($c in $st.Ctls) { $c.Control.SetSoftware([single]$v) }
+        $st.Mode = 'soft'; $st.Written = $v
+    }
+    function Set-FanTargetDefault($st) {
+        if ($st.Mode -eq 'default') { return }
+        foreach ($c in $st.Ctls) { $c.Control.SetDefault() }
+        $st.Mode = 'default'; $st.Written = -1; $st.Cur = $null
+    }
+    # Every controlled channel to its hardware default (the 1.7.3 wake fix:
+    # after S3 the chips forget our duty while LHM still caches it, so the
+    # next write must be a real mode change to reach them).
+    function Reset-FanTargets($fanSt) {
+        foreach ($k in $FanTargets) {
+            $st = $fanSt[$k]
+            if ($null -eq $st) { continue }
+            foreach ($c in $st.Ctls) { $c.Control.SetDefault() }
+            $st.Mode = 'default'; $st.Written = -1
+        }
+    }
+
+    # RPM target. freshMs > 0 when the tach was read this pass (ms since the
+    # previous fresh reading). A tach that reads 0 for 10 s while the fan is
+    # driven above its floor is a fault: the loop stops and the last duty
+    # stays, like a % setting, until the tach reads again.
+    function Step-FanRpm($st, [int]$target, [int]$floor, $calK, [int]$freshMs) {
+        $st.Target = $target
+        $hasCal = Test-FanCal $calK
+        if ($hasCal) {
+            $st.MaxRpm = [int]$calK.maxRpm
+            if ($target -gt [int]$calK.maxRpm) { $st.Limited = $true }
+        }
+        if ($st.RpmInit -or $null -eq $st.Cur -or $st.Cur -lt $floor) {
+            $st.RpmInit = $false
+            # a new target moves the fan for real: the filter window must not
+            # call the new speed a stray (Get-FanTachLoop)
+            $st.TachW = @(); $st.TachF = $null; $st.TachOk = $null; $st.TachSkip = 0
+            $st.LoopW = @(); $st.LoopD = @(); $st.Settled = $null; $st.FloorMs = 0; $st.MinRpm = $null
+            $ff = Get-FanFeedForward $target $calK $floor
+            if ($null -ne $ff) { $st.Cur = [double]$ff }
+            elseif ($null -eq $st.Cur -or $st.Cur -lt $floor) {
+                $h = Get-FanHwDuty $st
+                if ($null -ne $h -and $h -ge $floor -and $h -le 100) { $st.Cur = $h } else { $st.Cur = [double][math]::Max($floor, 50) }
+            }
+            Set-FanTargetDuty $st (Get-FanRound $st.Cur)
+            return
+        }
+        if ($freshMs -gt 0) {
+            $rpm = Get-FanTachLoop $st
+            if ($null -ne $rpm) {
+                if ($rpm -le 0) {
+                    $st.FaultMs += $freshMs
+                    if ($st.FaultMs -ge 10000) { $st.Fault = $true }
+                } else {
+                    $st.FaultMs = 0; $st.Fault = $false
+                    # Settled = the target the fan has settled on; a target
+                    # that moves away (curve mode) goes back to the fast loop
+                    if ($null -ne $st.Settled -and [math]::Abs($target - $st.Settled) -gt [math]::Max(0.02 * $target, 20)) {
+                        $st.Settled = $null; $st.LoopW = @(); $st.LoopD = @(); $st.PrevErr = $null
+                    }
+                    $win = $(if ($null -ne $st.Settled) { $FanTrimWin } else { $FanSettleWin })
+                    $w = @(@($st.LoopW) + $rpm)
+                    if ($w.Count -gt $win) { $w = @($w[($w.Count - $win)..($w.Count - 1)]) }
+                    $st.LoopW = $w
+                    if ($null -ne $st.Settled) {
+                        if ($w.Count -ge $win) {
+                            $med = Get-FanMedian $w
+                            $was = $st.Cur
+                            $st.Cur = [double](Step-FanTrim $st.Cur $target $med (Get-FanSlope $calK $st.Cur $rpm) $floor)
+                            # far off in two windows running: the fan itself
+                            # changed, not the tach - back to the fast loop
+                            if ([math]::Abs($med - $target) -gt [math]::Max(0.07 * $target, 80)) { $st.TrimOut++; $st.LoopW = @() } else { $st.TrimOut = 0 }
+                            if ($st.Cur -ne $was) { $st.LoopW = @() }
+                            if ($st.TrimOut -ge 2) { $st.Settled = $null; $st.LoopD = @(); $st.PrevErr = $null; $st.TrimOut = 0 }
+                        }
+                    } else {
+                        $r = Step-FanPI $st.Cur $target $rpm $st.PrevErr (Get-FanSlope $calK $st.Cur $rpm) $floor
+                        $st.Cur = [double]$r.Duty; $st.PrevErr = $r.Err
+                        # settled: the speed is right and the duty has stopped
+                        # moving (a slow fan passes its target on the way)
+                        $dw = @(@($st.LoopD) + $st.Cur)
+                        if ($dw.Count -gt $win) { $dw = @($dw[($dw.Count - $win)..($dw.Count - 1)]) }
+                        $st.LoopD = $dw
+                        $dm = $dw | Measure-Object -Minimum -Maximum
+                        if ($w.Count -ge $win -and ($dm.Maximum - $dm.Minimum) -le 3 -and [math]::Abs((Get-FanMedian $w) - $target) -le [math]::Max(0.03 * $target, 20) -and
+                            [math]::Abs($r.Err) -le [math]::Max(0.07 * $target, 60)) { $st.Settled = $target; $st.LoopW = @(); $st.LoopD = @(); $st.TrimOut = 0 }
+                    }
+                    # as slow as this fan goes and still over the target: say so
+                    if ($st.Cur -le $floor -and $null -ne $st.TachF -and $st.TachF -gt $target + [math]::Max(0.07 * $target, 80)) {
+                        $st.FloorMs += $freshMs
+                        if ($st.FloorMs -ge 15000) { $st.MinRpm = [int](10 * (Get-FanRound ($st.TachF / 10))) }
+                    } else { $st.FloorMs = 0; $st.MinRpm = $null }
+                    if ($st.Cur -ge 100 -and $rpm -lt 0.93 * $target) {
+                        $st.Limited = $true
+                        if (-not $hasCal) { $st.MaxRpm = [int]$rpm }
+                    } elseif (-not ($hasCal -and $target -gt [int]$calK.maxRpm)) { $st.Limited = $false }
+                }
+            }
+        }
+        Set-FanTargetDuty $st (Get-FanRound $st.Cur)
+    }
+
+    # Stall guard for a target on a % duty (curve, smart curve, fixed %,
+    # boost). freshMs as for Step-FanRpm. A tach that has never read above 0
+    # is not trusted (a hub may have none) and is left alone. Tach 0 for
+    # FanStallMs while the fan is driven at or above its floor -> Fault, and
+    # the floor goes up by FanStallStep (at most FanStallMax): returns that
+    # new floor once, else $null. The fault clears once the tach reads again.
+    function Step-FanStall($st, [int]$floor, [int]$freshMs) {
+        if ($freshMs -le 0) { return $null }
+        $rpm = Get-FanTach $st
+        if ($null -eq $rpm) { return $null }
+        if ($rpm -gt 0) { $st.TachSeen = $true; $st.StallMs = 0; $st.Fault = $false; return $null }
+        if (-not $st.TachSeen -or $st.Mode -ne 'soft' -or $st.Written -lt $floor) { $st.StallMs = 0; return $null }
+        $st.StallMs += $freshMs
+        if ($st.StallMs -lt $FanStallMs) { return $null }
+        $st.StallMs = 0
+        $st.Fault = $true
+        $nf = [int][math]::Min($FanStallMax, $floor + $FanStallStep)
+        if ($nf -le $floor) { return $null }
+        return $nf
+    }
+    # Keep a raised floor in the settings' fanCal (a new table, so readers
+    # holding the old one never see it change under them).
+    function Set-FanFloorMin($s, [string]$target, [int]$floor) {
+        $new = @{}
+        if ($s.fanCal -is [hashtable]) { foreach ($n in @($s.fanCal.Keys)) { $new[$n] = $s.fanCal[$n] } }
+        $e = @{}
+        $old = $new[$target]
+        if ($old -is [hashtable]) { foreach ($n in @($old.Keys)) { $e[$n] = $old[$n] } }
+        elseif ($null -ne $old) { foreach ($p in $old.PSObject.Properties) { $e[$p.Name] = $p.Value } }
+        $e.floorMin = $floor
+        $new[$target] = $e
+        $s.fanCal = $new
+    }
+
+    # One control pass over the three targets. hold = the temperature guard is
+    # on: board fans at 100%, the card on its own control. dtMs = time since the previous pass (slew, Quiet
+    # stop timing), freshMs = see Step-FanRpm. A floor raised by the stall
+    # guard goes into $s.fanCal at once and into the target's Raised (the
+    # worker reports and clears it). A failing target does not stop the
+    # others; the failures are thrown together at the end for the worker's log.
+    function Invoke-FanApply($fanSt, [string]$mode, $s, $cpuT, $gpuT, [bool]$boost, [bool]$hold, [int]$dtMs, [int]$freshMs) {
+        $errs = @()
+        foreach ($k in $FanTargets) {
+            $st = $fanSt[$k]
+            if ($null -eq $st -or $st.Ctls.Count -eq 0) { continue }
+            try {
+                $t = Get-FanTargetTemp $k $cpuT $gpuT
+                $tq = Get-FanQuietTemp $st $t $dtMs
+                if ($freshMs -gt 0) {
+                    $r0 = Get-FanTach $st
+                    if ($null -ne $r0 -and $r0 -gt 0) { $st.TachSeen = $true }
+                }
+                if ($hold) {
+                    # Too hot: the card takes its own fans back, the board fans
+                    # run at 100%. Not the BIOS default for those: after a kill
+                    # the chip's "default" can be the last duty Vento left.
+                    if ($k -eq 'gpu') {
+                        Set-FanTargetDefault $st
+                        $st.Kind = 'default'; $st.Unit = 'hardware'; $st.Target = $null
+                    } else {
+                        Set-FanTargetDuty $st 100; $st.Cur = 100.0
+                        $st.Kind = 'guard'; $st.Unit = 'auto'; $st.Target = 100
+                    }
+                    $st.Sig = ''; $st.Stopped = $false; $st.HoldDuty = $null; $st.LostMs = 0
+                    $st.QSince = 1e9; $st.StallMs = 0
+                    continue
+                }
+                $calK = $null
+                if ($s.fanCal -is [hashtable]) { $calK = $s.fanCal[$k] }
+                $floor = Get-FanFloor $k $calK $st.Min
+                if ($mode -eq 'quiet' -and $k -eq 'case' -and @('pct', 'rpm') -notcontains [string]$s[(Get-FanUnitKey $mode $k)]) { Step-FanQuiet $st $tq ([double]$s.quietStopBelow) }
+                else { $st.Stopped = $false; $st.QSince = 1e9 }
+                $want = Get-FanDesired $mode $k $s $cpuT $gpuT $floor $st.Stopped $boost
+                if ($want.Kind -ne 'hold') { $st.LostMs = 0 }
+                else {
+                    $st.LostMs += [math]::Max(0, $dtMs)
+                    if ($st.LostMs -ge $FanLostMs) {
+                        Set-FanTargetDefault $st
+                        $st.Kind = 'default'; $st.Unit = 'hardware'; $st.Target = $null; $st.Sig = ''; $st.HoldDuty = $null; $st.StallMs = 0
+                        continue
+                    }
+                }
+                # a resting fan that loses its reading must not stay at 0: run at the floor
+                if ($want.Kind -eq 'hold' -and $st.Kind -eq 'stop') { $want = @{ Kind = 'duty'; Duty = $floor; Unit = $want.Unit; Slew = $false } }
+                # Quiet, case group on Auto, running (not resting, not boosting): walk, don't jump
+                if ($mode -eq 'quiet' -and $k -eq 'case' -and $want.Kind -eq 'duty' -and $want.Unit -eq 'auto' -and $null -ne $tq) {
+                    $want = Step-FanHold $st ([double]$tq) ([double]$s.quietHoldAt) $floor ([int]$s.boostCase) $dtMs
+                } elseif (-not ($mode -eq 'quiet' -and $k -eq 'case' -and ($boost -or $want.Kind -eq 'hold' -or ($want.Unit -eq 'auto' -and $null -eq $tq)))) {
+                    # a rest, another mode or unit starts the walk again at the floor;
+                    # a boost or a pass without a temperature keeps it
+                    $st.HoldDuty = $null
+                }
+                $st.Floor = $floor; $st.Kind = $want.Kind; $st.Unit = $want.Unit
+                # a new mode/kind/unit (or a new fixed RPM target) restarts the loop state
+                $sig = '{0}|{1}|{2}' -f $mode, $want.Kind, $want.Unit
+                if ($want.Kind -eq 'rpm' -and $mode -ne 'curve') { $sig += '|' + $want.Rpm }
+                if ($sig -ne $st.Sig) {
+                    $st.Sig = $sig; $st.PrevErr = $null; $st.FaultMs = 0; $st.Fault = $false
+                    $st.Limited = $false; $st.MaxRpm = $null; $st.RpmInit = $true; $st.StallMs = 0
+                }
+                if ($want.Kind -ne 'duty') { $st.StallMs = 0 }
+                if ($want.Kind -eq 'stop') {
+                    # NVIDIA cards refuse levels under their minimum: hand the
+                    # card back instead, whose own 0-RPM mode stops it when cool.
+                    if ($k -eq 'gpu' -and $st.Min -gt 0) { Set-FanTargetDefault $st }
+                    else { Set-FanTargetDuty $st 0; $st.Cur = 0.0 }
+                    $st.Target = 0
+                } elseif ($want.Kind -eq 'duty') {
+                    $w = [double]$want.Duty
+                    if ($want.Slew) {
+                        if ($null -eq $st.Cur) {
+                            # taking over from the hardware: start where it is
+                            $h = Get-FanHwDuty $st
+                            if ($null -ne $h -and $h -ge $floor -and $h -le 100) { $st.Cur = $h } else { $st.Cur = $w }
+                        } elseif ($st.Cur -lt $floor) {
+                            $st.Cur = [double]$floor   # from a stop: kick straight to the start duty
+                        }
+                        $st.Cur = Step-Slew $st.Cur $w $dtMs 5
+                    } else {
+                        $st.Cur = $w
+                    }
+                    $st.Target = [int]$want.Duty
+                    Set-FanTargetDuty $st (Get-FanRound $st.Cur)
+                    $nf = Step-FanStall $st $floor $freshMs
+                    if ($null -ne $nf) { Set-FanFloorMin $s $k $nf; $st.Raised = $nf }
+                } elseif ($want.Kind -eq 'rpm') {
+                    Step-FanRpm $st ([int]$want.Rpm) $floor $calK $freshMs
+                }
+            } catch {
+                $errs += ('{0} fan: {1}' -f $k, $_.Exception.Message)
+            }
+        }
+        if ($errs.Count -gt 0) { throw ($errs -join '; ') }
+    }
+
+    # What the UI and the local API show per target.
+    function Get-FanSnapshot($fanSt) {
+        $o = @{}
+        foreach ($k in $FanTargets) {
+            $st = $fanSt[$k]
+            if ($null -eq $st) { continue }
+            $rpm = Get-FanTach $st
+            $duty = $null
+            if ($st.Mode -eq 'soft') { $duty = $st.Written }
+            $unit = [string]$st.Unit
+            if ($st.Ctls.Count -eq 0 -or $st.Kind -eq 'default' -or ($st.Mode -ne 'soft' -and $st.Kind -ne 'stop')) { $unit = 'hardware' }
+            $o[$k] = @{ Rpm = $(if ($null -ne $rpm) { [int]$rpm } else { $null }); Duty = $duty; Unit = $unit
+                        Kind = [string]$st.Kind; Target = $st.Target; Floor = $st.Floor; Stopped = [bool]$st.Stopped
+                        Fault = [bool]$st.Fault; Limited = [bool]$st.Limited; MaxRpm = $st.MaxRpm; MinRpm = $(if ($st.Kind -eq 'rpm') { $st.MinRpm } else { $null })
+                        Available = ($st.Ctls.Count -gt 0); Channels = $st.Ctls.Count }
+        }
+        return $o
+    }
+
+    # Calibration: every target with a control and a tach ramps up from its
+    # lowest step at the same time (about a minute). The CPU fan starts at
+    # 20% (it never stops, not even here) and the card at its own minimum.
+    # Est = a target's expected run time; the 0% step's wait moves it.
+    function New-FanCalRun($fanSt) {
+        $plan = @{}
+        $longest = 0
+        foreach ($k in $FanTargets) {
+            $st = $fanSt[$k]
+            if ($null -eq $st -or $st.Ctls.Count -eq 0 -or $null -eq $st.Tach) { continue }
+            $lo = 0
+            if ($k -eq 'cpu') { $lo = 20 }
+            elseif ($k -eq 'gpu') { $lo = [int][math]::Ceiling($st.Min) }
+            $steps = @($lo) + @($FanCalSteps | Where-Object { $_ -gt $lo })
+            $ms = 8000 + 6000 + 3000 * [math]::Max(0, $steps.Count - 2)
+            if ($ms -gt $longest) { $longest = $ms }
+            $plan[$k] = @{ Steps = $steps; Idx = 0; Ms = 0; Rpms = @(); Levels = @(); Samples = @(); Started = $false; Done = $false; Result = $null
+                           Est = $ms; Est0 = $ms; ZeroMs = 0; ZeroN = 0; NoStop = $false }
+        }
+        return @{ Plan = $plan; Elapsed = 0; Total = $longest; Begun = $false }
+    }
+    function Get-FanCalHold($p) {
+        if ($p.Idx -eq 0) { return 8000 }            # a lowest step above 0% (CPU, card)
+        if ($p.Idx -eq $p.Steps.Count - 1) { return 6000 }
+        return 3000
+    }
+    # Is a step finished? The 0% step waits for a stop (see FanCalStopMs):
+    # three 0 readings in a row over 3 s, or FanCalStopMaxMs (NoStop). A
+    # hardware that refused 0% (level read back off) cannot stop: plain hold.
+    function Test-FanCalStep($p, [double]$rpm, [double]$level, [int]$dtMs) {
+        if ($p.Idx -ne 0 -or [int]$p.Steps[0] -ne 0 -or ($level -ge 0 -and $level -gt 2)) { return ($p.Ms -ge (Get-FanCalHold $p)) }
+        if ($rpm -le 0) { $p.ZeroMs += $dtMs; $p.ZeroN++ } else { $p.ZeroMs = 0; $p.ZeroN = 0 }
+        if ($p.ZeroN -ge 3 -and $p.ZeroMs -ge $FanCalStopMs) { return $true }
+        if ($p.Ms -ge $FanCalStopMaxMs) { $p.NoStop = $true; return $true }
+        return $false
+    }
+    # One calibration pass (call about once a second with fresh tach values).
+    # Returns $true once every target has finished its ramp.
+    function Step-FanCalRun($run, $fanSt, [int]$dtMs) {
+        foreach ($k in @($run.Plan.Keys)) {
+            $p = $run.Plan[$k]; $st = $fanSt[$k]
+            if ($p.Done) { continue }
+            if ($p.Started) {
+                $p.Ms += $dtMs
+                # raw: a filter window would carry the previous step's speed
+                # over; Get-FanCalResult takes medians instead
+                $r = Get-FanTachRaw $st
+                if ($null -eq $r) { $r = 0 }
+                $p.Rpms += [double]$r
+                $lv = Get-FanHwDuty $st
+                if ($null -eq $lv) { $lv = -1 }
+                $p.Levels += [double]$lv
+                $stepDone = Test-FanCalStep $p ([double]$r) ([double]$lv) $dtMs
+                # the 0% step planned 8 s: a longer wait (or a quicker stop) moves the estimate
+                if ($p.Idx -eq 0 -and [int]$p.Steps[0] -eq 0) {
+                    if ($stepDone) { $p.Est = $p.Est0 + ($p.Ms - 8000) }
+                    else { $p.Est = $p.Est0 + [math]::Max(0, $p.Ms - 8000) }
+                }
+                if ($stepDone) {
+                    $p.Samples += , @{ Duty = [int]$p.Steps[$p.Idx]; Rpms = @($p.Rpms); Levels = @($p.Levels) }
+                    $p.Rpms = @(); $p.Levels = @(); $p.Ms = 0; $p.Idx++
+                    if ($p.Idx -ge $p.Steps.Count) {
+                        $p.Done = $true
+                        $p.Result = Get-FanCalResult $p.Samples
+                        continue
+                    }
+                }
+            }
+            $p.Started = $true
+            Set-FanTargetDuty $st ([int]$p.Steps[$p.Idx])
+        }
+        # time counts from the first pass that measured something
+        if ($run.Begun) { $run.Elapsed += $dtMs } else { $run.Begun = $true }
+        $tot = 0
+        foreach ($p in $run.Plan.Values) { if ($p.Est -gt $tot) { $tot = $p.Est } }
+        if ($tot -gt 0) { $run.Total = $tot }
+        foreach ($p in $run.Plan.Values) { if (-not $p.Done) { return $false } }
+        return $true
+    }
+    # Start duty, from steps whose last three readings say "stopped" (two
+    # or more read 0) or "turning" (none does): the first turning step after
+    # the last stopped one, so it is never below a duty the fan was seen not
+    # to run at; min RPM = that step's median. A ramp from 0% must first
+    # have seen the fan stand still (all three 0): a fan still coasting must
+    # not count as starting at 0%. A fan never seen stopped gets no trusted
+    # start: the first turning step from FanCalNoStopStart up (floor >= 35%,
+    # as uncalibrated) and noStop. Max RPM = the top step's median. A
+    # step the hardware did not take (its level read back more than 2 points
+    # off) is skipped. $null = no usable tach.
+    function Get-FanCalResult($samples) {
+        $all = @($samples)
+        if ($all.Count -eq 0) { return $null }
+        $ok = New-Object System.Collections.ArrayList
+        foreach ($sm in $all) {
+            $r = @($sm.Rpms); $lv = @($sm.Levels)
+            if ($lv.Count -gt 0 -and $lv[-1] -ge 0 -and [math]::Abs($lv[-1] - $sm.Duty) -gt 2) { continue }
+            if ($r.Count -lt 3) { continue }
+            [void]$ok.Add($sm)
+        }
+        if ($ok.Count -eq 0) { return $null }
+        $seenStop = ([int]$ok[0].Duty -ne 0)
+        $start = $null; $minRpm = 0
+        foreach ($sm in $ok) {
+            $tail = @(@($sm.Rpms)[-3..-1])
+            $zeros = @($tail | Where-Object { $_ -le 0 }).Count
+            if ($zeros -eq 3) { $seenStop = $true }
+            if ($zeros -ge 2) { $start = $null; continue }
+            if ($zeros -eq 0 -and $null -eq $start -and $seenStop) {
+                $start = [int]$sm.Duty
+                $minRpm = Get-FanRound (Get-FanMedian $tail)
+            }
+        }
+        $noStop = $false
+        if (-not $seenStop) {
+            $noStop = $true
+            foreach ($sm in $ok) {
+                $tail = @(@($sm.Rpms)[-3..-1])
+                if ([int]$sm.Duty -ge $FanCalNoStopStart -and @($tail | Where-Object { $_ -le 0 }).Count -eq 0) {
+                    $start = [int]$sm.Duty
+                    $minRpm = Get-FanRound (Get-FanMedian $tail)
+                    break
+                }
+            }
+        }
+        if ($null -eq $start) { return $null }
+        $lr = @($all[-1].Rpms)
+        if ($lr.Count -eq 0) { return $null }
+        # medians, not max/average: one stray tach value must not become the calibration
+        $maxRpm = Get-FanRound (Get-FanMedian @($lr | Select-Object -Last $FanTachWin))
+        if ($maxRpm -le 0 -or $maxRpm -lt $minRpm) { return $null }
+        $o = @{ startDuty = $start; minRpm = $minRpm; maxRpm = $maxRpm }
+        if ($noStop) { $o.noStop = $true }
+        return $o
+    }
+}
+# <<< fan-logic
+. $script:fanLogic
+
 function Get-DefaultSettings {
-    @{
+    $d = @{
         startMinimized   = $false      # start hidden in the tray
         closeToTray      = $true       # X button hides instead of exiting
         lastMode         = 'auto'      # last user-chosen mode, restored at launch
@@ -692,6 +1609,9 @@ function Get-DefaultSettings {
         apiEnabled       = $true
         apiPort          = 47219
     }
+    # per-fan control keys (see the fan model above)
+    foreach ($kv in (Get-FanDefaults).GetEnumerator()) { $d[$kv.Key] = $kv.Value }
+    return $d
 }
 
 function Limit([double]$v, [double]$lo, [double]$hi) {
@@ -900,6 +1820,15 @@ function Import-Settings {
     $apiPort = 0
     if (-not [int]::TryParse([string]$s.apiPort, [ref]$apiPort) -or $apiPort -lt 1024 -or $apiPort -gt 65535) { $apiPort = 47219 }
     $s.apiPort = $apiPort
+    # Per-fan control. A 1.9.1 file has none of these keys: their defaults
+    # stand in, and the old keys (quietCase.. perfCpu, curve40..80) keep
+    # their values and meaning. In its own guard so a bad value here can
+    # only reset these keys.
+    try { Repair-FanSettings $s }
+    catch {
+        foreach ($kv in (Get-FanDefaults).GetEnumerator()) { $s[$kv.Key] = $kv.Value }
+        $s.caseGroup = @([string]$s.caseFanChannel)
+    }
     try { [void][System.Windows.Media.ColorConverter]::ConvertFromString([string]$s.accentColor) }
     catch { $s.accentColor = '#4C8DFF' }
     return $s
@@ -925,8 +1854,46 @@ $sync = [hashtable]::Synchronized(@{
     Error           = $null
     DdcQueue        = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
     Ddc             = [hashtable]::Synchronized(@{ Gen = 0; WGen = 0; Busy = $false; Monitors = @(); LastWrite = $null })
+    FanLogic        = $script:fanLogic.ToString()   # the fan model, re-created inside the worker
+    Command         = $null                         # one-shot worker command: 'calibrate' | 'calibrate-cancel'
 })
 foreach ($k in $script:settings.Keys) { $sync.Settings[$k] = $script:settings[$k] }
+
+# Fan calibration, for the Fans page. The worker runs the ramp and reports
+# progress in $sync.Data.CalProgress (@{ Active; Pct }) and the outcome in
+# $sync.Data.CalResult (@{ Seq; Ok; Reason; Targets; Missing; Cal; At });
+# the UI tick calls Sync-FanCalibration, which stores a new result in the
+# settings file once and returns it (else $null). A floor raised by the
+# worker's stall guard arrives in $sync.Data.FloorRaise (@{ Seq; Raised =
+# @{ target = new floor }; Cal; Gen }) and Sync-FanFloor stores it the same
+# way. The worker owns fanCal: both carry its whole table with Gen, and only
+# a newer Gen than the last one stored is written, whatever order they come in.
+$script:fanCalSeq = 0
+$script:fanFloorSeq = 0
+$script:fanCalGen = 0
+function Start-FanCalibration { $sync.Command = 'calibrate' }
+function Stop-FanCalibration { $sync.Command = 'calibrate-cancel' }
+function Save-FanCal($cal, $gen) {
+    if ($null -eq $gen) { $gen = $script:fanCalGen + 1 }   # a report without one counts as newest
+    if ($null -eq $cal -or [int]$gen -le $script:fanCalGen) { return }
+    $script:fanCalGen = [int]$gen
+    $script:settings.fanCal = $cal
+    Export-Settings $script:settings
+}
+function Sync-FanFloor {
+    $f = $sync.Data.FloorRaise
+    if ($null -eq $f -or [int]$f.Seq -eq $script:fanFloorSeq) { return $null }
+    $script:fanFloorSeq = [int]$f.Seq
+    Save-FanCal $f.Cal $f.Gen
+    return $f
+}
+function Sync-FanCalibration {
+    $r = $sync.Data.CalResult
+    if ($null -eq $r -or [int]$r.Seq -eq $script:fanCalSeq) { return $null }
+    $script:fanCalSeq = [int]$r.Seq
+    if ($r.Ok) { Save-FanCal $r.Cal $r.Gen }
+    return $r
+}
 
 # --- Worker: only this runspace touches LibreHardwareMonitor ---------
 $worker = {
@@ -934,6 +1901,15 @@ $worker = {
     $pc = $null
     $controls = @()
     try {
+        # the fan model (pure functions, see "Fan model" in the main script)
+        . ([scriptblock]::Create([string]$sync.FanLogic))
+        # Test hook, never set by the app: a harness may shorten the fan
+        # model's timings ($sync.FanTuning = @{ FanQuietMinMs = 0; ... }).
+        if ($sync.FanTuning -is [hashtable]) {
+            foreach ($n in @('FanQuietAvgMs', 'FanQuietMinMs', 'FanStallMs', 'FanCalStopMaxMs')) {
+                if ($null -ne $sync.FanTuning[$n]) { Set-Variable -Name $n -Value ([int]$sync.FanTuning[$n]) }
+            }
+        }
         $pc = New-Object LibreHardwareMonitor.Hardware.Computer
         $pc.IsMotherboardEnabled = $true
         $pc.IsCpuEnabled = $true
@@ -955,7 +1931,7 @@ $worker = {
 
         # Resolve sensor references once, reuse them afterwards.
         # Channel names come from settings so other boards can remap them;
-        # if a named channel is missing we fall back to first/second found.
+        # Select-FanHeaders decides what a missing name falls back to.
         $cpuChan  = [string]$sync.Settings.cpuFanChannel
         $caseChan = [string]$sync.Settings.caseFanChannel
 
@@ -964,21 +1940,44 @@ $worker = {
         if ($mb) { $sio = $mb.SubHardware | Select-Object -First 1; $sync.Data.MbName = $mb.Name }
 
         $fanCpu = $null; $fanCase = $null; $ctlCpu = $null; $ctlCase = $null
-        $spares = @()
+        $allFans = @(); $allCtls = @()
         if ($sio) {
             $allFans = @($sio.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Fan' }     | Sort-Object Name)
             $allCtls = @($sio.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Control' } | Sort-Object Name)
-            $fanCpu  = $allFans | Where-Object { $_.Name -eq $cpuChan }  | Select-Object -First 1
-            $fanCase = $allFans | Where-Object { $_.Name -eq $caseChan } | Select-Object -First 1
-            $ctlCpu  = $allCtls | Where-Object { $_.Name -eq $cpuChan }  | Select-Object -First 1
-            $ctlCase = $allCtls | Where-Object { $_.Name -eq $caseChan } | Select-Object -First 1
-            if (-not $fanCpu)  { $fanCpu  = $allFans | Where-Object { $_ -ne $fanCase } | Select-Object -First 1 }
-            if (-not $fanCase) { $fanCase = $allFans | Where-Object { $_ -ne $fanCpu }  | Select-Object -First 1 }
-            if (-not $ctlCpu)  { $ctlCpu  = $allCtls | Where-Object { $_ -ne $ctlCase } | Select-Object -First 1 }
-            if (-not $ctlCase) { $ctlCase = $allCtls | Where-Object { $_ -ne $ctlCpu }  | Select-Object -First 1 }
-            $spares = @($allCtls | Where-Object { $_ -ne $ctlCpu -and $_ -ne $ctlCase })
+            $pick = Select-FanHeaders @($allCtls | ForEach-Object { $_.Name }) $cpuChan $caseChan
+            $ctlCpu  = $allCtls | Where-Object { $pick.Cpu -and $_.Name -eq $pick.Cpu }   | Select-Object -First 1
+            $ctlCase = $allCtls | Where-Object { $pick.Case -and $_.Name -eq $pick.Case } | Select-Object -First 1
+            # Each role's speed comes from the tach with its header's name; a
+            # board without controllable headers still shows its fans.
+            $pickF = Select-FanHeaders @($allFans | ForEach-Object { $_.Name }) $(if ($ctlCpu) { $ctlCpu.Name } else { $cpuChan }) $(if ($ctlCase) { $ctlCase.Name } else { $caseChan })
+            $fanCpu  = $allFans | Where-Object { $pickF.Cpu -and $_.Name -eq $pickF.Cpu }   | Select-Object -First 1
+            $fanCase = $allFans | Where-Object { $pickF.Case -and $_.Name -eq $pickF.Case } | Select-Object -First 1
         }
-        $controls = @(@($ctlCpu, $ctlCase) + $spares | Where-Object { $_ })
+        # every board header goes back to the BIOS in the worker's finally
+        $controls = @($allCtls | Where-Object { $_ })
+
+        # Case group: the headers named in caseGroup (default: just the case
+        # channel) all get the case duty; the CPU header never joins. The
+        # group is judged by the first member that has a tach. Re-resolved
+        # when caseGroup changes.
+        function Resolve-CaseGroup($names) {
+            $ctls = @(); $tach = $null
+            $names = @(@($names) | ForEach-Object { [string]$_ } | Where-Object { $_ })
+            if ($names.Count -eq 0) { $names = @($caseChan) }
+            if ($ctlCase -and ($names -contains $caseChan)) { $ctls += $ctlCase }
+            foreach ($c in $allCtls) {
+                if ($c -eq $ctlCpu -or $ctls -contains $c) { continue }
+                if ($names -contains [string]$c.Name) { $ctls += $c }
+            }
+            if ($ctls.Count -eq 0 -and $ctlCase) { $ctls = @($ctlCase) }
+            foreach ($c in $ctls) {
+                if ($c -eq $ctlCase -and $fanCase) { $tach = $fanCase; break }
+                $f = $allFans | Where-Object { $_.Name -eq $c.Name } | Select-Object -First 1
+                if ($f) { $tach = $f; break }
+            }
+            return @{ Ctls = $ctls; Tach = $tach; Key = ($names -join '|') }
+        }
+        $caseGrp = Resolve-CaseGroup $sync.Settings.caseGroup
 
         # Board temp: SuperIO temp sensor names are chip-specific and often
         # unlabeled, so settings override -> known names -> first plausible.
@@ -1028,6 +2027,25 @@ $worker = {
             $gpuFans = @($gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Fan' } | Sort-Object Name)
             $sync.Data.GpuName = $gpuHw.Name
         }
+        # NVIDIA cards expose their coolers as LHM Control sensors ('GPU Fan',
+        # or 'GPU Fan 1' / 'GPU Fan 2' with several controllers; NvAPI
+        # SetCoolerLevels / ClientFanCoolersSetControl underneath). All of
+        # them get the GPU duty. Other cards stay read-only.
+        $gpuCtls = @(); $gpuMin = 0.0
+        if ($gpuHw -and $gpuHw.HardwareType.ToString() -eq 'GpuNvidia') {
+            $gpuCtls = @($gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Control' -and $null -ne $_.Control } | Sort-Object Name)
+        }
+        foreach ($c in $gpuCtls) {
+            if ([double]$c.Control.MinSoftwareValue -gt $gpuMin) { $gpuMin = [double]$c.Control.MinSoftwareValue }
+            # Startup: hand the card back to its own control before anything
+            # else - a manual level outlives a process that ended without its
+            # finally block. LHM starts each control as Undefined, so this is
+            # a real mode change and reaches the card.
+            try { $c.Control.SetDefault() }
+            catch { $sync.TickError = 'GPU fan reset at startup failed: ' + $_.Exception.Message }
+        }
+        $controls = @($controls) + $gpuCtls
+        $sync.Data.GpuFanControl = ($gpuCtls.Count -gt 0)
         $gpuLoad = $null
         if ($gpuHw) {
             $gpuLoad = $gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Load' -and $_.Name -eq 'GPU Core' } | Select-Object -First 1
@@ -1085,23 +2103,19 @@ $worker = {
         }
         if (@($ssdUnits | Where-Object { $_.Nvme }).Count -gt 0) { $ssdUnits = @($ssdUnits | Where-Object { $_.Nvme }) }
 
-        function Get-CurveTarget([double]$t, $s) {
-            # piecewise-linear case fan curve over 40/55/70/80 deg C
-            $pts = @(@(40, [int]$s.curve40), @(55, [int]$s.curve55), @(70, [int]$s.curve70), @(80, [int]$s.curve80))
-            if ($t -le $pts[0][0]) { return $pts[0][1] }
-            if ($t -ge $pts[3][0]) { return $pts[3][1] }
-            for ($i = 0; $i -lt 3; $i++) {
-                if ($t -le $pts[$i + 1][0]) {
-                    $f = ($t - $pts[$i][0]) / ($pts[$i + 1][0] - $pts[$i][0])
-                    return [int][math]::Round($pts[$i][1] + ($pts[$i + 1][1] - $pts[$i][1]) * $f)
-                }
-            }
-            return $pts[3][1]
+        # The three fan targets and the control-loop state (fan model above).
+        $fanSt = @{
+            cpu  = (New-FanTarget 'cpu' @($ctlCpu) $fanCpu 0)
+            case = (New-FanTarget 'case' $caseGrp.Ctls $caseGrp.Tach 0)
+            gpu  = (New-FanTarget 'gpu' $gpuCtls $(if ($gpuFans.Count -ge 1) { $gpuFans[0] } else { $null }) $gpuMin)
         }
-
-        function Set-CaseSpeed([int]$pct) {
-            if ($ctlCase) { $ctlCase.Control.SetSoftware([math]::Max(20, $pct)) }
-        }
+        # Force = run a control pass now; Hold = the temperature guard handed
+        # every fan to the hardware; Cal = calibration run in progress.
+        # CalGen counts every change of fanCal made here (calibration, stall
+        # guard) so the UI stores the newest one; FloorSeq numbers stall reports.
+        $fx = @{ Force = $true; Hold = $false; HoldCool = 0; LastCtl = [long]0; LastFresh = [long]0; TachNew = $false
+                 Cal = $null; CalSeq = 0; CalGen = 0; FloorSeq = 0; CaseKey = $caseGrp.Key
+                 Spares = @($allCtls | Where-Object { $_ -ne $ctlCpu -and $caseGrp.Ctls -notcontains $_ }) }
 
         function Reset-FanControls {
             # LHM's Control setters are change-gated and nothing in its update
@@ -1113,30 +2127,62 @@ $worker = {
             # makes the next SetSoftware a real mode change, whose handler
             # writes the value to the chip (verified in LHM 0.9.6 source:
             # Control.cs setters + SuperIOHardware.cs ControlModeChanged).
-            if ($ctlCpu)  { $ctlCpu.Control.SetDefault() }
-            if ($ctlCase) { $ctlCase.Control.SetDefault() }
+            # Covers the CPU fan, every case group member and the GPU; the
+            # next control pass writes them all again.
+            Reset-FanTargets $fanSt
         }
 
+        # After wake (and each staged re-apply) every fan gets the full wait
+        # before it counts as stalled: the time asleep is no stall time.
+        function Reset-FanStallClock([long]$now) {
+            $fx.LastFresh = $now
+            foreach ($st in $fanSt.Values) { if ($st) { $st.StallMs = 0; $st.FaultMs = 0 } }
+        }
+
+        # Switch the active mode. The duties themselves are written by the
+        # control pass (Invoke-FanApply), which this schedules at once.
         function Set-Mode([string]$mode) {
-            $s = $sync.Settings
-            switch ($mode) {
-                'quiet'       { if ($ctlCpu) { $ctlCpu.Control.SetDefault() }
-                                Set-CaseSpeed $s.quietCase }
-                'normal'      { if ($ctlCpu) { $ctlCpu.Control.SetDefault() }
-                                Set-CaseSpeed $s.normalCase }
-                'performance' { if ($ctlCpu) { $ctlCpu.Control.SetSoftware([math]::Max(30, [int]$s.perfCpu)) }
-                                Set-CaseSpeed $s.perfCase }
-                'curve'       { if ($ctlCpu) { $ctlCpu.Control.SetDefault() } }   # case speed applied by the loop
-                'auto'        { if ($ctlCpu) { $ctlCpu.Control.SetDefault() }
-                                if ($ctlCase) { $ctlCase.Control.SetDefault() } }
+            if ($mode -ne [string]$sync.Data.ActiveMode) {
+                foreach ($st in $fanSt.Values) { $st.Stopped = $false; $st.PrevErr = $null; $st.FaultMs = 0; $st.Fault = $false; $st.Sig = '' }
             }
-            foreach ($sp in $spares) { $sp.Control.SetDefault() }
+            foreach ($sp in $fx.Spares) { $sp.Control.SetDefault() }
             $sync.Data.ActiveMode = $mode
+            $fx.Force = $true
         }
 
-        # restore the last user-chosen mode ('auto' = BIOS control, nothing to apply)
+        # End a calibration run: keep what it measured (unless it was cut
+        # short), report it, and go back to the active mode from a known state.
+        function Stop-FanCal([string]$why) {
+            $run = $fx.Cal
+            $fx.Cal = $null
+            if ($null -eq $run) { return }
+            $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)
+            $old = $sync.Settings.fanCal
+            $new = @{}
+            if ($old -is [hashtable]) { foreach ($k in $old.Keys) { $new[$k] = $old[$k] } }
+            $got = @{}; $missing = @()
+            if (-not $why) {
+                # a new measurement replaces the whole entry, a stall-raised floor included
+                foreach ($k in $FanTargets) {
+                    $p = $run.Plan[$k]
+                    if ($p -and $p.Result) { $p.Result.ts = $stamp; $new[$k] = $p.Result; $got[$k] = $p.Result }
+                    elseif ($fanSt[$k].Ctls.Count -gt 0) { $missing += $k }
+                }
+                $sync.Settings.fanCal = $new
+                $fx.CalGen++
+            }
+            $fx.CalSeq++
+            $sync.Data.CalResult = @{ Seq = $fx.CalSeq; Ok = (-not $why); Reason = $why; Targets = $got; Missing = $missing; Cal = $new; At = $stamp; Gen = $fx.CalGen }
+            $sync.Data.CalProgress = @{ Active = $false; Pct = $(if ($why) { 0 } else { 100 }) }
+            Reset-FanControls
+            Set-Mode ([string]$sync.Data.ActiveMode)
+        }
+
+        # Restore the last user-chosen mode. Auto is Vento's own curves now,
+        # so it is applied like the others.
         $initMode = [string]$sync.Settings.lastMode
-        if (@('quiet','normal','performance','curve') -contains $initMode) { Set-Mode $initMode }
+        if (@('quiet','normal','performance','curve','auto') -notcontains $initMode) { $initMode = 'auto' }
+        Set-Mode $initMode
 
         $sync.Status = 'ready'
         $boostOn = $false
@@ -1145,7 +2191,6 @@ $worker = {
         $detOn = $false; $detHot = 0; $detIdle = 0
         $sync.Data.GameDetected = $false
         $coolMs = 0; $coolHot = 0
-        $lastCurve = -100
         $sinceUpdate = 999999
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
         $lastLoopMs = [long]0
@@ -1166,6 +2211,7 @@ $worker = {
             $tickMs = [int][math]::Max(0, [math]::Min(5000, $nowMs - $lastLoopMs))
             $lastLoopMs = $nowMs
             $s = $sync.Settings
+            $updated = $false   # set when the sensor pass below re-read the chips
             # Resume from sleep/hibernate: the SuperIO drops our software fan
             # control back to its BIOS default (often full speed), and nothing
             # re-applies a fixed mode until the mode changes. A wall-clock jump
@@ -1177,11 +2223,12 @@ $worker = {
                 # Reset-FanControls is what makes this re-apply actually reach
                 # the chip - see its comment. The staged repeats below cover a
                 # board whose EC settles late and re-arms its own defaults.
+                # An active Quiet boost survives: the control pass reads it.
+                if ($fx.Cal) { Stop-FanCal 'sleep' }
                 Reset-FanControls
                 Set-Mode $sync.Data.ActiveMode
-                if ($boostOn -and $sync.Data.ActiveMode -eq 'quiet' -and $s.boostEnabled) { Set-CaseSpeed $s.boostCase }
-                $lastCurve = -100
                 $sinceUpdate = 999999
+                Reset-FanStallClock $nowMs
                 $reapplyAt = @(($nowMs + 5000), ($nowMs + 15000), ($nowMs + 45000))
             }
             $lastWall = $wallNow
@@ -1189,13 +2236,34 @@ $worker = {
                 $reapplyAt = @($reapplyAt | Select-Object -Skip 1)
                 Reset-FanControls
                 Set-Mode $sync.Data.ActiveMode
-                if ($boostOn -and $sync.Data.ActiveMode -eq 'quiet' -and $s.boostEnabled) { Set-CaseSpeed $s.boostCase }
-                $lastCurve = -100
+                Reset-FanStallClock $nowMs
+            }
+            # one-shot commands from the UI (fan calibration)
+            $cmd = $sync.Command
+            if ($cmd) {
+                $sync.Command = $null
+                if ($cmd -eq 'calibrate' -and -not $fx.Cal) {
+                    if ($fx.Hold) {
+                        $fx.CalSeq++
+                        $sync.Data.CalResult = @{ Seq = $fx.CalSeq; Ok = $false; Reason = 'temperature'; Targets = @{}; Missing = @(); Cal = $sync.Settings.fanCal; At = $null }
+                    } else {
+                        $fx.Cal = New-FanCalRun $fanSt
+                        $sync.Data.CalProgress = @{ Active = $true; Pct = 0 }
+                        if ($fx.Cal.Plan.Count -eq 0) { Stop-FanCal 'nothing' }
+                        $fx.Force = $true
+                    }
+                } elseif ($cmd -eq 'calibrate-cancel') {
+                    Stop-FanCal 'cancelled'
+                }
             }
             $pending = $sync.PendingMode
             if ($pending) {
                 # Clear only if unchanged so a click landing mid-cycle isn't lost
                 if ($sync.PendingMode -eq $pending) { $sync.PendingMode = $null }
+                # a mode picked by the user ends a calibration and a guard hold
+                # (the guard trips again on the next pass if it is still hot)
+                if ($fx.Cal) { Stop-FanCal 'mode' }
+                $fx.Hold = $false; $fx.HoldCool = 0
                 Set-Mode $pending
                 $boostOn = $false
                 $sync.Data.BoostActive = $false
@@ -1203,19 +2271,25 @@ $worker = {
                 $sync.Data.GameBoost = $false
                 $coolMs = 0; $coolHot = 0
                 $sync.Data.CoolDown = $false
-                $lastCurve = -100
                 $sinceUpdate = 999999   # apply curve/read sensors promptly
                 $sync.Data.Warning = $null
             }
             if ($sync.SettingsChanged) {
                 $sync.SettingsChanged = $false
-                $lastCurve = -100
+                # a changed case group: old members go back to the BIOS (as
+                # spares), the new set starts from a clean state
+                $grp = Resolve-CaseGroup $s.caseGroup
+                if ($grp.Key -ne $fx.CaseKey) {
+                    Set-FanTargetDefault $fanSt.case
+                    $fanSt.case = New-FanTarget 'case' $grp.Ctls $grp.Tach 0
+                    $fx.CaseKey = $grp.Key
+                    $fx.Spares = @($allCtls | Where-Object { $_ -ne $ctlCpu -and $grp.Ctls -notcontains $_ })
+                }
                 Set-Mode $sync.Data.ActiveMode
-                # Keep an active Quiet boost alive across live tweaks from the
-                # mode panel - Set-Mode just dropped the case fans to quietCase.
-                if ($boostOn) {
-                    if ($sync.Data.ActiveMode -eq 'quiet' -and $s.boostEnabled) { Set-CaseSpeed $s.boostCase }
-                    else { $boostOn = $false; $sync.Data.BoostActive = $false }
+                # An active Quiet boost stays alive across live tweaks from the
+                # mode panel; it ends if Quiet or the boost itself is gone.
+                if ($boostOn -and -not ($sync.Data.ActiveMode -eq 'quiet' -and $s.boostEnabled)) {
+                    $boostOn = $false; $sync.Data.BoostActive = $false
                 }
                 $sinceUpdate = 999999   # re-evaluate curve/boost with the new values promptly
             }
@@ -1233,7 +2307,6 @@ $worker = {
                         $coolMs = 0; $coolHot = 0
                         $sync.Data.CoolDown = $false
                         Set-Mode $preGame
-                        $lastCurve = -100
                         $sinceUpdate = 999999   # apply the returned mode's curve promptly
                     } else {
                         $sync.Data.CoolLeft = $coolMs
@@ -1258,12 +2331,33 @@ $worker = {
                     if ($u.Dead) { continue }
                     try { $u.Hw.Update() } catch { $u.Dead = $true }
                 }
+                $updated = $true
+                $fx.TachNew = $true   # kept until a control pass has used it
 
                 $d = $sync.Data
-                $d.CpuFan  = if ($fanCpu  -and $null -ne $fanCpu.Value)  { [int]$fanCpu.Value }  else { $null }
-                $d.CaseFan = if ($fanCase -and $null -ne $fanCase.Value) { [int]$fanCase.Value } else { $null }
-                $d.CpuTemp = if ($cpuTemp -and $null -ne $cpuTemp.Value) { [math]::Round($cpuTemp.Value, 1) } else { $null }
-                $d.GpuTemp = if ($gpuTemp -and $null -ne $gpuTemp.Value) { [math]::Round($gpuTemp.Value, 1) } else { $null }
+                # the cards show the filtered reading (Update-FanTach) when the
+                # fan target reads the same sensor, else the raw one
+                $fc = $fanSt.cpu
+                $d.CpuFan = if ($fc -and $fanCpu -and $fc.Tach -eq $fanCpu -and $null -ne $fc.TachF) { [int]$fc.TachF }
+                            elseif ($fanCpu -and $null -ne $fanCpu.Value) { [int]$fanCpu.Value } else { $null }
+                # the case group's tach (the case channel's own by default)
+                $caseTach = $fanSt.case.Tach
+                if (-not $caseTach) { $caseTach = $fanCase }
+                $d.CaseFan = if ($fanSt.case.Tach -and $null -ne $fanSt.case.TachF) { [int]$fanSt.case.TachF }
+                             elseif ($caseTach -and $null -ne $caseTach.Value) { [int]$caseTach.Value } else { $null }
+                # Every board fan header with its live speed and role, for the
+                # case group picker on the Settings page.
+                $caseNames = @($fanSt.case.Ctls | ForEach-Object { [string]$_.Name })
+                $hdr = @()
+                foreach ($c in $allCtls) {
+                    $f = $allFans | Where-Object { $_.Name -eq $c.Name } | Select-Object -First 1
+                    $role = 'spare'
+                    if ($ctlCpu -and $c -eq $ctlCpu) { $role = 'cpu' } elseif ($caseNames -contains [string]$c.Name) { $role = 'case' }
+                    $hdr += , @{ Name = [string]$c.Name; Rpm = $(if ($f -and $null -ne $f.Value) { [int]$f.Value } else { $null }); Role = $role }
+                }
+                $d.FanHeaders = $hdr
+                $d.CpuTemp = if ($cpuTemp) { Get-FanTempOk $cpuTemp.Value } else { $null }
+                $d.GpuTemp = if ($gpuTemp) { Get-FanTempOk $gpuTemp.Value } else { $null }
                 $d.GpuFan1 = if ($gpuFans.Count -ge 1 -and $null -ne $gpuFans[0].Value) { [int]$gpuFans[0].Value } else { $null }
                 $d.GpuFan2 = if ($gpuFans.Count -ge 2 -and $null -ne $gpuFans[1].Value) { [int]$gpuFans[1].Value } else { $null }
                 $d.RamLoad = if ($ramLoad -and $null -ne $ramLoad.Value) { [math]::Round($ramLoad.Value) } else { $null }
@@ -1289,31 +2383,18 @@ $worker = {
 
                 # Quiet-mode cooling boost with hysteresis: raise the case
                 # fans above boostHigh, fall back to Quiet speed below boostLow.
+                # The control pass below turns the flag into a duty.
                 if ($d.ActiveMode -eq 'quiet' -and $s.boostEnabled) {
                     $hot  = (($null -ne $d.CpuTemp) -and ($d.CpuTemp -ge $s.boostHigh)) -or
                             (($null -ne $d.GpuTemp) -and ($d.GpuTemp -ge $s.boostHigh))
                     $cool = (($null -eq $d.CpuTemp) -or ($d.CpuTemp -le $s.boostLow)) -and
                             (($null -eq $d.GpuTemp) -or ($d.GpuTemp -le $s.boostLow))
-                    if (-not $boostOn -and $hot)  { Set-CaseSpeed $s.boostCase;  $boostOn = $true }
-                    elseif ($boostOn -and $cool)  { Set-CaseSpeed $s.quietCase;  $boostOn = $false }
+                    if (-not $boostOn -and $hot)  { $boostOn = $true;  $fx.Force = $true }
+                    elseif ($boostOn -and $cool)  { $boostOn = $false; $fx.Force = $true }
                 } elseif ($boostOn) {
                     $boostOn = $false
                 }
                 $d.BoostActive = $boostOn
-
-                # Curve mode: case fans follow the temperature curve (max of CPU/GPU)
-                if ($d.ActiveMode -eq 'curve') {
-                    $tMax = $null
-                    if ($null -ne $d.CpuTemp) { $tMax = [double]$d.CpuTemp }
-                    if (($null -ne $d.GpuTemp) -and (($null -eq $tMax) -or ($d.GpuTemp -gt $tMax))) { $tMax = [double]$d.GpuTemp }
-                    if ($null -ne $tMax) {
-                        $target = Get-CurveTarget $tMax $s
-                        if ([math]::Abs($target - $lastCurve) -ge 3) { Set-CaseSpeed $target; $lastCurve = $target }
-                        $d.CurveTarget = $lastCurve   # show what was actually applied
-                    }
-                } else {
-                    $d.CurveTarget = $null
-                }
 
                 # Auto game boost: sustained GPU load switches to Performance,
                 # sustained idle switches back to the previous mode.
@@ -1369,7 +2450,6 @@ $worker = {
                                     $d.CoolDown = $true
                                 } else {
                                     Set-Mode $preGame
-                                    $lastCurve = -100
                                 }
                             }
                         }
@@ -1388,7 +2468,6 @@ $worker = {
                             $preGame = $d.ActiveMode
                             $gameEngaged = $gameMode
                             Set-Mode $gameMode
-                            $lastCurve = -100   # entering curve: apply the curve target promptly
                             $gameOn = $true; $d.GameBoost = $true; $d.GameMode = $gameEngaged
                             $d.GameDetected = $true; $detOn = $true
                             $gameHot = 0; $gameIdle = 0
@@ -1400,21 +2479,102 @@ $worker = {
                     # don't strand the fans in the game mode
                     $gameOn = $false; $d.GameBoost = $false
                     $coolMs = 0; $coolHot = 0; $d.CoolDown = $false
-                    if ($d.ActiveMode -eq $gameEngaged) { Set-Mode $preGame; $lastCurve = -100 }
+                    if ($d.ActiveMode -eq $gameEngaged) { Set-Mode $preGame }
                 }
 
-                # Safety guard: in any manual mode, runaway temps force Auto.
-                if ($d.ActiveMode -ne 'auto') {
-                    if ((($null -ne $d.CpuTemp) -and ($d.CpuTemp -gt $s.cpuMaxTemp)) -or
-                        (($null -ne $d.GpuTemp) -and ($d.GpuTemp -gt $s.gpuMaxTemp))) {
-                        Set-Mode 'auto'
-                        $boostOn = $false
-                        $d.BoostActive = $false
-                        $gameOn = $false; $gameHot = 0; $gameIdle = 0
-                        $d.GameBoost = $false
-                        $coolMs = 0; $coolHot = 0; $d.CoolDown = $false
-                        $d.Warning = 'High temperature - fans switched back to Auto'
+                # Safety guard, in every mode (Auto included - Vento drives the
+                # fans there too now): runaway temps put the CPU and case fans
+                # at 100% and hand the graphics card's back to the card at once
+                # (the control pass right below writes it), until both cooled.
+                $guard = Step-FanGuard $fx.Hold $d.CpuTemp $d.GpuTemp ([double]$s.cpuMaxTemp) ([double]$s.gpuMaxTemp) $fx.HoldCool $passMs
+                $fx.HoldCool = $guard.CoolMs
+                if ($guard.Trip) {
+                    if ($fx.Cal) { Stop-FanCal 'temperature' }
+                    $fx.Hold = $true
+                    Set-Mode 'auto'
+                    $boostOn = $false
+                    $d.BoostActive = $false
+                    $gameOn = $false; $gameHot = 0; $gameIdle = 0
+                    $d.GameBoost = $false
+                    $coolMs = 0; $coolHot = 0; $d.CoolDown = $false
+                    $d.Warning = 'High temperature - CPU and case fans at full speed until the PC cools down'
+                } elseif ($guard.Release) {
+                    $fx.Hold = $false
+                    $fx.Force = $true
+                }
+            }
+
+            # Fan control pass: about once a second, and at once after a mode,
+            # settings or boost change. RPM targets and calibration need a
+            # fresh tach reading each pass, so only then are the fan chips
+            # re-read here (the full sensor pass above keeps updateIntervalMs).
+            if ($fx.Force -or ($nowMs - $fx.LastCtl) -ge 1000) {
+                $dtC = [int][math]::Min(5000, [math]::Max(0, $nowMs - $fx.LastCtl))
+                $fx.LastCtl = $nowMs
+                $fx.Force = $false
+                $needTach = ($null -ne $fx.Cal)
+                foreach ($st in $fanSt.Values) { if ($st.Kind -eq 'rpm') { $needTach = $true } }
+                $freshMs = 0
+                if ($needTach -and ($nowMs - $fx.LastFresh) -ge 900) {
+                    if (-not $updated) {
+                        if ($sio) {
+                            try { $sio.Update() } catch { $sync.TickError = 'fan chip read failed: ' + $_.Exception.Message }
+                        }
+                        if ($gpuHw -and $fanSt.gpu.Ctls.Count -gt 0) {
+                            try { $gpuHw.Update() } catch { $sync.TickError = 'GPU fan read failed: ' + $_.Exception.Message }
+                        }
                     }
+                    $freshMs = [int][math]::Min(5000, $nowMs - $fx.LastFresh)
+                    $fx.LastFresh = $nowMs
+                } elseif ($fx.TachNew -and ($nowMs - $fx.LastFresh) -ge 900) {
+                    # the sensor pass re-read the tachs since the last control
+                    # pass: the % stall guard uses them (no extra chip reads for
+                    # it). Not $updated: the two passes can run on different
+                    # loop turns for good (2000 ms against 1000 ms), and the
+                    # filtered speed would then never move.
+                    $freshMs = [int][math]::Min(5000, $nowMs - $fx.LastFresh)
+                    $fx.LastFresh = $nowMs
+                }
+                $d = $sync.Data
+                if ($freshMs -gt 0) {
+                    # one filtered reading per fresh tach: the control pass, the API and the cards share it
+                    foreach ($st in $fanSt.Values) { if ($st) { Update-FanTach $st } }
+                    $fx.TachNew = $false
+                }
+                if ($fx.Cal) {
+                    # abort well before the guard would trip: fans run slow here
+                    if ((($null -ne $d.CpuTemp) -and ($d.CpuTemp -gt [math]::Min(80, [double]$s.cpuMaxTemp - 5))) -or
+                        (($null -ne $d.GpuTemp) -and ($d.GpuTemp -gt ([double]$s.gpuMaxTemp - 5)))) {
+                        Stop-FanCal 'temperature'
+                    } elseif ($freshMs -gt 0) {
+                        if (Step-FanCalRun $fx.Cal $fanSt $freshMs) { Stop-FanCal '' }
+                        else { $d.CalProgress = @{ Active = $true; Pct = [int][math]::Min(99, 100.0 * $fx.Cal.Elapsed / [math]::Max(1, $fx.Cal.Total)) } }
+                    }
+                }
+                if (-not $fx.Cal) {
+                    $boostNow = ($boostOn -and [string]$d.ActiveMode -eq 'quiet' -and [bool]$s.boostEnabled)
+                    try {
+                        Invoke-FanApply $fanSt ([string]$d.ActiveMode) $s $d.CpuTemp $d.GpuTemp $boostNow $fx.Hold $dtC $freshMs
+                    } finally {
+                        # a floor the stall guard raised: already in $s.fanCal;
+                        # the UI tick stores it in the settings file (Sync-FanFloor)
+                        $raised = @{}
+                        foreach ($k in $FanTargets) {
+                            $st = $fanSt[$k]
+                            if ($st -and $null -ne $st.Raised) { $raised[$k] = [int]$st.Raised; $st.Raised = $null }
+                        }
+                        if ($raised.Count -gt 0) {
+                            $fx.CalGen++; $fx.FloorSeq++
+                            $d.FloorRaise = @{ Seq = $fx.FloorSeq; Raised = $raised; Cal = $s.fanCal; Gen = $fx.CalGen }
+                        }
+                        $snap = Get-FanSnapshot $fanSt
+                        $d.Fans = $snap
+                        $d.FanFault = (@($snap.Values | Where-Object { $_.Fault }).Count -gt 0)
+                        $d.FanHold = $fx.Hold
+                        $d.CurveTarget = $(if ([string]$d.ActiveMode -eq 'curve' -and $fanSt.case.Mode -eq 'soft') { $fanSt.case.Written } else { $null })
+                    }
+                } else {
+                    $d.Fans = Get-FanSnapshot $fanSt
                 }
             }
             $tickErr = 0
@@ -4333,18 +5493,11 @@ function Update-Glass($d) {
         (G 'RCpu').Text = $(if ($null -ne $d.CpuFan) { '{0}' -f $d.CpuFan } else { '--' })
         (G 'RCase').Text = $(if ($null -ne $d.CaseFan) { '{0}' -f $d.CaseFan } else { '--' })
         (G 'RGpu').Text = $(if ($null -ne $d.GpuFan1) { '{0}' -f $d.GpuFan1 } else { '--' })
-        # what each fan is being asked for in this mode
-        $mode = [string]$d.ActiveMode
-        $case = switch ($mode) {
-            'quiet' { '{0}% set' -f $script:settings.quietCase }
-            'normal' { '{0}% set' -f $script:settings.normalCase }
-            'performance' { '{0}% set' -f $script:settings.perfCase }
-            'curve' { $(if ($null -ne $d.CurveTarget) { '{0}% from curve' -f $d.CurveTarget } else { 'Following the curve' }) }
-            default { 'Automatic' }
-        }
-        if ($d.BoostActive) { $case = 'Boost {0}%' -f $script:settings.boostCase }
-        (G 'DutyCase').Text = $case
-        (G 'DutyCpu').Text = $(if ($mode -eq 'performance') { '{0}% set' -f $script:settings.perfCpu } else { 'Motherboard curve' })
+        # what each fan is being asked for right now (the worker's per-fan state)
+        $fans = $(if ($d.Fans -is [hashtable]) { $d.Fans } else { @{} })
+        (G 'DutyCpu').Text = Format-GFanDuty 'cpu' $fans.cpu ([bool]$d.BoostActive)
+        (G 'DutyCase').Text = Format-GFanDuty 'case' $fans.case ([bool]$d.BoostActive)
+        (G 'DutyGpu').Text = Format-GFanDuty 'gpu' $fans.gpu ([bool]$d.BoostActive)
         if ($null -ne $d.MbName -and -not (G 'PcBoard').Text) { (G 'PcBoard').Text = $d.MbName }
         if ($script:glassReveal -or $script:histTick % 4 -eq 0) { Update-GlassHero $d }
     }
@@ -4355,6 +5508,7 @@ function Update-Glass($d) {
     }
     if ((G 'PageFans').Visibility -eq 'Visible') {
         if ($script:glassReveal -or [string]$d.ActiveMode -ne $script:gFansMode) { Update-GlassFans ([string]$d.ActiveMode) }
+        else { Update-GFanLive }
         if ($script:glassReveal -or $script:histTick % 4 -eq 0) {
             Show-GlassFansChart
             if ((G 'CurvePanel').IsVisible -and $null -eq $script:gCurveDrag) { Show-GlassCurve }
@@ -4376,7 +5530,7 @@ function Update-Glass($d) {
         }
     }
     if ((G 'PageSettings').Visibility -eq 'Visible') {
-        if ($script:glassReveal) { Update-GlassSettings } elseif ($script:histTick % 2 -eq 0) { Update-GUpdateRow }
+        if ($script:glassReveal) { Update-GlassSettings } elseif ($script:histTick % 2 -eq 0) { Update-GUpdateRow; Update-GCaseGroupLive }
     }
     if ($script:glassReveal) {
         if ((G 'PageAlerts').Visibility -eq 'Visible') { Update-GlassAlerts }
@@ -4408,9 +5562,11 @@ foreach ($mi in $script:heroMenuItems) {
 
 
 # --- Glass: Fans -------------------------------------------------------------
-# The sliders under the mode picker are the legacy mode panel's rows
-# ($script:modePanelDef) re-dressed: same settings keys, same ranges, same
-# Apply-ModeSetting path, so the engine sees exactly what it always did.
+# One row per fan target (CPU fan, case group, graphics card): unit Auto / % /
+# RPM and its value for the mode on screen, through the fan model's key
+# helpers (Get-FanUnitKey / Get-FanPctKey / Get-FanRpmKey / Get-FanCurveKey),
+# so the old keys (quietCase.. perfCpu, curve40..80) stay the % storage the
+# legacy panel and the engine read. Quiet adds Stop below and the boost rows.
 # Any setting change from the new pages goes through Set-GSetting.
 function Set-GSetting([string]$key, $value) {
     $script:settings[$key] = $value
@@ -4419,16 +5575,149 @@ function Set-GSetting([string]$key, $value) {
     $script:saveTimer.Stop(); $script:saveTimer.Start()
 }
 $script:gFanRow = @{
-    quietCase  = @('Case fan speed', 'While no boost is running', 0xEC4A)
-    boostHigh  = @('Boost above', 'CPU or GPU temperature that wakes the fans up', 0xE9CA)
-    boostLow   = @('Resume below', 'Fans settle back once CPU and GPU cool to this', 0xF1E8)
-    boostCase  = @('Boost speed', 'Case fan speed while boosting', 0xE945)
-    normalCase = @('Case fan speed', 'A steady speed for everyday use', 0xEC4A)
-    perfCase   = @('Case fan speed', 'Case fans in Performance', 0xEC4A)
-    perfCpu    = @('CPU fan speed', 'CPU cooler in Performance', 0xE950)
+    quietStopBelow = @('Stop below', 'Case fans on Auto rest while cooler than this', 0xE769)
+    quietHoldAt    = @('Hold at', 'Above this, case fans on Auto speed up a little at a time', 0xE916)
+    boostHigh      = @('Boost above', 'CPU or GPU temperature that wakes the fans up', 0xE9CA)
+    boostLow       = @('Resume below', 'Fans settle back once CPU and GPU cool to this', 0xF1E8)
+    boostCase      = @('Boost speed', 'Case fan speed while boosting', 0xE945)
 }
+# Quiet's extra rows: label, key, min, max, suffix (Stop below's range is
+# the one Repair-FanSettings keeps).
+$script:gFanExtra = @{
+    quiet = @(@('Stop below', 'quietStopBelow', 35, 70, "$([char]0xB0)"),
+              @('Boost above', 'boostHigh', 60, 90, "$([char]0xB0)"),
+              @('Resume below', 'boostLow', 40, 85, "$([char]0xB0)"),
+              @('Boost speed', 'boostCase', 30, 100, '%'),
+              @('Hold at', 'quietHoldAt', 40, 85, "$([char]0xB0)"))   # slot 5 sits under Stop below
+}
+$script:gFanUi = @{ cpu = 'Cpu'; case = 'Case'; gpu = 'Gpu' }
+$script:gFanTargetName = @{ cpu = 'CPU fan'; case = 'Case fans'; gpu = 'Graphics card' }
 $script:gFansMode = $null
 $script:gFansLoading = $false
+$script:gCurveTarget = 'case'
+
+# The unit a target runs on in a mode (curve mode has its own keys).
+function Get-GFanUnit($s, [string]$mode, [string]$t) {
+    $u = ([string]$s[(Get-FanUnitKey $mode $t)]).ToLowerInvariant()
+    if (@('auto', 'pct', 'rpm') -notcontains $u) { $u = 'auto' }
+    return $u
+}
+function Get-GFanCal($s, [string]$t) {
+    $c = $s.fanCal
+    if ($c -is [hashtable] -and (Test-FanCal $c[$t])) { return $c[$t] }
+    return $null
+}
+# the whole fanCal entry, a stall-raised floorMin on its own included
+function Get-GFanCalEntry($s, [string]$t) {
+    $c = $s.fanCal
+    if ($c -is [hashtable]) { return $c[$t] }
+    return $null
+}
+# Slider range for a target in a unit. %: the fan's start-duty floor up to
+# 100 (the engine never runs it lower). RPM: the calibrated min..max RPM;
+# uncalibrated a wide guess that also covers the highest speed seen. A stored
+# RPM value outside the range widens it, so loading a page never moves it.
+function Get-GFanRange([string]$t, [string]$unit, $s, $snap, $stored) {
+    $cal = Get-GFanCal $s $t
+    if ($unit -eq 'rpm') {
+        if ($cal) {
+            $lo = [int]([math]::Ceiling([double]$cal.minRpm / 10) * 10)
+            $hi = [int]([math]::Floor([double]$cal.maxRpm / 10) * 10)
+        } else {
+            $lo = 300
+            $hi = $(if ($t -eq 'gpu') { 3000 } else { 2000 })
+            if ($snap -and $null -ne $snap.MaxRpm -and [double]$snap.MaxRpm -gt 0) { $hi = [int][math]::Max($hi, [math]::Ceiling([double]$snap.MaxRpm / 100) * 100) }
+        }
+        if ($lo -lt 100) { $lo = 100 }
+        if ($hi -lt $lo + 100) { $hi = $lo + 100 }
+        if ($null -ne $stored -and [int]$stored -gt 0) {
+            $lo = [int][math]::Min($lo, [math]::Floor([int]$stored / 10) * 10); $hi = [int][math]::Max($hi, [math]::Ceiling([int]$stored / 10) * 10)
+        }
+        return @{ Min = $lo; Max = $hi; Step = 10; Cal = [bool]$cal }
+    }
+    $floor = $null
+    if ($snap -and $null -ne $snap.Floor) { $floor = [int]$snap.Floor }
+    if ($null -eq $floor) { $floor = [int](Get-FanFloor $t (Get-GFanCalEntry $s $t) 0) }
+    return @{ Min = $floor; Max = 100; Step = 1; Cal = [bool]$cal }
+}
+# The keys "Reset to defaults" puts back for a manual mode: each target's
+# unit, % and RPM value, plus Quiet's Stop below and boost rows. The old
+# panel keys (quietCase.. perfCpu) are among them through Get-FanPctKey.
+function Get-GFanResetKeys([string]$mode) {
+    $k = New-Object System.Collections.ArrayList
+    foreach ($t in $script:FanTargets) {
+        foreach ($n in @((Get-FanUnitKey $mode $t), (Get-FanPctKey $mode $t), (Get-FanRpmKey $mode $t))) { if (-not $k.Contains($n)) { [void]$k.Add($n) } }
+    }
+    foreach ($row in @($script:gFanExtra[$mode])) { if ($row -and -not $k.Contains([string]$row[1])) { [void]$k.Add([string]$row[1]) } }
+    return , @($k)
+}
+# Live line under a fan's name: its speed and anything worth knowing.
+function Format-GFanCaption([string]$t, $snap) {
+    if ($null -eq $snap) { return '' }
+    if (-not $snap.Available) { return $(if ($t -eq 'gpu') { 'The card controls its own fans' } else { 'Fan header not found' }) }
+    $parts = @()
+    if ($null -ne $snap.Rpm) { $parts += ('{0} RPM' -f [int]$snap.Rpm) }
+    if ($snap.Fault) { $parts += 'Not responding' }
+    elseif ($snap.Stopped) { $parts += 'Resting while cool' }
+    elseif ([string]$snap.Kind -eq 'guard') { $parts += 'Full speed until cool' }
+    elseif ([string]$snap.Unit -eq 'hardware') { $parts += 'Hardware control' }
+    elseif ($snap.Limited -and $null -ne $snap.MaxRpm) { $parts += ('max {0} RPM' -f [int]$snap.MaxRpm) }
+    elseif ($null -ne $snap.MinRpm) { $parts += ('min {0} RPM' -f [int]$snap.MinRpm) }
+    return ($parts -join (' {0} ' -f [char]0xB7))
+}
+function Format-GFanValue([string]$unit, [int]$v) {
+    if ($unit -eq 'rpm') { return '{0} RPM' -f $v }
+    if ($unit -eq 'pct') { return '{0}%' -f $v }
+    return ''
+}
+# What a fan is being asked for right now (Home page captions).
+function Format-GFanDuty([string]$t, $snap, [bool]$boost) {
+    if ($null -eq $snap) { return '' }
+    if (-not $snap.Available -or [string]$snap.Unit -eq 'hardware') { return 'Hardware control' }
+    if ([string]$snap.Kind -eq 'guard') { return 'Full speed until cool' }
+    if ($snap.Stopped) { return 'Resting while cool' }
+    if ($t -eq 'case' -and $boost -and $null -ne $snap.Duty) { return 'Boost {0}%' -f [int]$snap.Duty }
+    if ([string]$snap.Kind -eq 'rpm' -and $null -ne $snap.Target) { return 'Target {0} RPM' -f [int]$snap.Target }
+    if ($null -eq $snap.Duty) { return '' }
+    if ([string]$snap.Unit -eq 'auto') { return '{0}% from curve' -f [int]$snap.Duty }
+    return '{0}% set' -f [int]$snap.Duty
+}
+function Get-GFanSnap([string]$t) {
+    $d = $sync.Data
+    if ($d -and $d.Fans -is [hashtable]) { return $d.Fans[$t] }
+    return $null
+}
+
+# One target row: unit picker, slider range and value for this mode.
+function Update-GFanRow([string]$t) {
+    $mode = $script:gFansMode
+    $n = $script:gFanUi[$t]
+    $snap = Get-GFanSnap $t
+    $u = Get-GFanUnit $script:settings $mode $t
+    $was = $script:gFansLoading
+    $script:gFansLoading = $true
+    try {
+        (G "FU${n}Auto").IsChecked = ($u -eq 'auto'); (G "FU${n}Pct").IsChecked = ($u -eq 'pct'); (G "FU${n}Rpm").IsChecked = ($u -eq 'rpm')
+        $none = [bool]($snap -and -not $snap.Available)
+        (G "FUH$n").IsEnabled = -not $none
+        (G "FTC$n").Text = Format-GFanCaption $t $snap
+        $sl = G "FTS$n"
+        $sl.Tag = $null
+        if ($u -eq 'auto' -or $none) {
+            $sl.Visibility = 'Collapsed'; (G "FTA$n").Visibility = $(if ($none) { 'Collapsed' } else { 'Visible' }); (G "FTV$n").Text = ''
+            return
+        }
+        $key = $(if ($u -eq 'rpm') { Get-FanRpmKey $mode $t } else { Get-FanPctKey $mode $t })
+        $stored = [int]$script:settings[$key]
+        $r = Get-GFanRange $t $u $script:settings $snap $(if ($u -eq 'rpm') { $stored } else { $null })
+        $sl.Minimum = [double]$r.Min; $sl.Maximum = [double]$r.Max
+        $sl.TickFrequency = [double]$r.Step; $sl.SmallChange = [double]$r.Step; $sl.LargeChange = [double]$r.Step * 5
+        $sl.Value = [double]$stored
+        (G "FTV$n").Text = Format-GFanValue $u $(if ($u -eq 'rpm') { $stored } else { [int]$sl.Value })
+        $sl.Tag = @{ T = $t; Unit = $u; Key = $key }
+        $sl.Visibility = 'Visible'; (G "FTA$n").Visibility = 'Collapsed'
+    } finally { $script:gFansLoading = $was }
+}
 function Update-GlassFans([string]$mode) {
     $script:gFansMode = $mode
     $name = $(switch ($mode) { 'quiet' { 'Quiet' } 'normal' { 'Normal' } 'performance' { 'Performance' } 'curve' { 'Curve' } default { 'Auto' } })
@@ -4437,18 +5726,25 @@ function Update-GlassFans([string]$mode) {
     (G 'FAutoHint').Visibility = $(if ($isAuto) { 'Visible' } else { 'Collapsed' })
     (G 'FansReset').Visibility = $(if ($isAuto -or $isCurve) { 'Collapsed' } else { 'Visible' })
     (G 'SlidersPanel').Visibility = $(if ($isAuto -or $isCurve) { 'Collapsed' } else { 'Visible' })
+    (G 'FCurvePick').Visibility = $(if ($isCurve) { 'Visible' } else { 'Collapsed' })
     (G 'CurvePanel').Visibility = $(if ($isCurve) { 'Visible' } else { 'Collapsed' })
-    if ($isCurve) { [void](G 'CurveCanvas').Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [action]{ Show-GlassCurve }) }
+    Update-GFanCal
+    if ($isCurve) {
+        Update-GCurveHead
+        [void](G 'CurveCanvas').Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Loaded, [action]{ Show-GlassCurve })
+    }
     if ($isAuto -or $isCurve) { return }
     $script:gFansLoading = $true
     try {
-        (G 'FBoostCard').Visibility = $(if ($mode -eq 'quiet') { 'Visible' } else { 'Collapsed' })
+        foreach ($t in $script:FanTargets) { Update-GFanRow $t }
+        $quiet = ($mode -eq 'quiet')
+        (G 'FBoostCard').Visibility = $(if ($quiet) { 'Visible' } else { 'Collapsed' })
         (G 'FBoostOn').IsChecked = [bool]$script:settings.boostEnabled
-        $boostOff = ($mode -eq 'quiet' -and -not [bool]$script:settings.boostEnabled)
-        $def = @($script:modePanelDef[$mode])
-        for ($i = 1; $i -le 4; $i++) {
+        $boostOff = ($quiet -and -not [bool]$script:settings.boostEnabled)
+        $def = @($script:gFanExtra[$mode])
+        for ($i = 1; $i -le 5; $i++) {
             $slot = G "FSlot$i"; $sl = G "S$i"
-            if ($i -gt $def.Count) { $sl.Tag = $null; $slot.Visibility = 'Collapsed'; continue }
+            if ($i -gt $def.Count -or $null -eq $def[$i - 1]) { $sl.Tag = $null; $slot.Visibility = 'Collapsed'; continue }
             $row = $def[$i - 1]; $key = [string]$row[1]
             $meta = $script:gFanRow[$key]
             $sl.Tag = $null
@@ -4466,7 +5762,38 @@ function Update-GlassFans([string]$mode) {
         }
     } finally { $script:gFansLoading = $false }
 }
-foreach ($i in 1..4) {
+# live captions while the page is open (never touches a slider)
+function Update-GFanLive {
+    if ($script:gFansMode -and @('quiet', 'normal', 'performance') -contains $script:gFansMode) {
+        foreach ($t in $script:FanTargets) {
+            $snap = Get-GFanSnap $t
+            (G "FTC$($script:gFanUi[$t])").Text = Format-GFanCaption $t $snap
+            # a fan that appears or goes away changes what the row can offer
+            $none = [bool]($snap -and -not $snap.Available)
+            if ((G "FUH$($script:gFanUi[$t])").IsEnabled -eq $none) { Update-GFanRow $t }
+        }
+    }
+    Update-GFanCal
+}
+foreach ($t in @('Cpu', 'Case', 'Gpu')) {
+    foreach ($u in @('Auto', 'Pct', 'Rpm')) {
+        (G "FU$t$u").Add_Click({ param($s, $e)
+            if ($script:gFansLoading -or -not $script:gFansMode) { return }
+            $tt = $s.Name.Substring(2, $s.Name.Length - 2 - $(if ($s.Name.EndsWith('Auto')) { 4 } else { 3 })).ToLowerInvariant()
+            Set-GSetting (Get-FanUnitKey $script:gFansMode $tt) ([string]$s.Tag)
+            Update-GFanRow $tt
+        })
+    }
+    (G "FTS$t").Add_ValueChanged({ param($s, $e)
+        $tag = $s.Tag
+        if ($null -eq $tag) { return }
+        $v = [int]([math]::Round($s.Value / [double]$s.TickFrequency) * [double]$s.TickFrequency)
+        (G "FTV$($script:gFanUi[$tag.T])").Text = Format-GFanValue $tag.Unit $v
+        if ($script:gFansLoading) { return }
+        Set-GSetting $tag.Key $v
+    })
+}
+foreach ($i in 1..5) {
     (G "S$i").Add_ValueChanged({ param($s, $e)
         $row = $s.Tag
         if ($null -eq $row) { return }
@@ -4476,7 +5803,7 @@ foreach ($i in 1..4) {
         Apply-ModeSetting ([string]$row[1]) ([int]$s.Value)
         if ([string]$row[1] -eq 'boostHigh') {
             # keep 'Resume below' at least 3 degrees under 'Boost above'
-            foreach ($j in 1..4) {
+            foreach ($j in 1..5) {
                 $o = G "S$j"
                 if ($o.Tag -and [string]$o.Tag[1] -eq 'boostLow') { $o.Maximum = [math]::Min(85, [double]$s.Value - 3) }
             }
@@ -4489,40 +5816,174 @@ foreach ($i in 1..4) {
 })
 (G 'FansReset').Add_Click({
     $mode = $script:gFansMode
-    if (-not $mode -or $mode -eq 'auto') { return }
+    if (-not $mode -or @('quiet', 'normal', 'performance') -notcontains $mode) { return }
     $defaults = Get-DefaultSettings
-    foreach ($row in @($script:modePanelDef[$mode])) { Apply-ModeSetting ([string]$row[1]) ([int]$defaults[$row[1]]) }
+    foreach ($k in (Get-GFanResetKeys $mode)) { Set-GSetting $k $defaults[$k] }
     Update-GlassFans $mode
 })
 
-# --- curve editor: four draggable points at 40/55/70/80 deg (curve40..80) ---
+# --- calibration card ---
+$script:gCalMsg = ''
+$script:gCalAsked = [DateTime]::MinValue
+# what a finished (or stopped) run means for the user
+function Format-GCalResult($r) {
+    if ($null -eq $r) { return '' }
+    if ($r.Ok) {
+        $miss = @(@($r.Missing) | Where-Object { $_ } | ForEach-Object { $script:gFanTargetName[[string]$_] })
+        if ($miss.Count) { return 'Calibration finished. No reading from: {0}.' -f ($miss -join ', ') }
+        $nos = @()
+        if ($r.Targets -is [hashtable]) {
+            foreach ($t in $script:FanTargets) { $e = $r.Targets[$t]; if ($e -and $e.noStop) { $nos += $script:gFanTargetName[$t] } }
+        }
+        if ($nos.Count) { return 'Calibration finished. {0} never stopped at 0%, so Vento keeps a safe minimum speed.' -f ($nos -join ', ') }
+        return 'Calibration finished.'
+    }
+    switch ([string]$r.Reason) {
+        'temperature' { return 'Calibration stopped: the PC is too warm. Try again once it cools down.' }
+        'cancelled' { return 'Calibration stopped.' }
+        'mode' { return 'Calibration stopped because the fan mode changed.' }
+        'sleep' { return 'Calibration stopped because the PC went to sleep.' }
+        'nothing' { return 'No fans that Vento can control were found.' }
+    }
+    return 'Calibration stopped.'
+}
+# one fan's line: the measurement, and a minimum the stall guard raised
+function Format-GCalLine($cal) {
+    $line = 'Not calibrated'
+    if (Test-FanCal $cal) { $line = 'Starts at {0}%  {1}  {2}{3}{4} RPM' -f [int]$cal.startDuty, [char]0xB7, [int]$cal.minRpm, [char]0x2013, [int]$cal.maxRpm }
+    $fm = $null
+    if ($cal) { $fm = Get-FanField $cal 'floorMin' }
+    if ($null -ne $fm -and [int]$fm -gt 0) { $line += '  {0}  Minimum {1}%' -f [char]0xB7, [int]$fm }
+    return $line
+}
+# what the stall guard did, in words
+function Format-GFloorRaise($f) {
+    if ($null -eq $f -or -not ($f.Raised -is [hashtable])) { return '' }
+    $parts = @()
+    foreach ($t in $script:FanTargets) {
+        if ($null -ne $f.Raised[$t]) { $parts += '{0} stopped turning. Vento raised the minimum to {1}%.' -f $script:gFanTargetName[$t], [int]$f.Raised[$t] }
+    }
+    return ($parts -join ' ')
+}
+function Update-GFanCal {
+    $p = $null; if ($sync.Data) { $p = $sync.Data.CalProgress }
+    $active = ($p -and $p.Active)
+    # just clicked: the worker picks the command up on its next pass
+    $pending = (-not $active -and ([DateTime]::Now - $script:gCalAsked).TotalSeconds -lt 4)
+    $b = G 'FCalBtn'
+    if ($active -or $pending) {
+        $b.Content = 'Stop'
+        (G 'FCalText').Text = 'Calibrating... {0}%' -f $(if ($active) { [int]$p.Pct } else { 0 })
+    } else {
+        $b.Content = 'Calibrate fans'
+        (G 'FCalText').Text = $(if ($script:gCalMsg) { $script:gCalMsg } else { 'Fans will ramp to full speed for about a minute.' })
+    }
+    $any = $false
+    foreach ($t in $script:FanTargets) {
+        $c = Get-GFanCalEntry $script:settings $t
+        if ($c) { $any = $true }
+        (G "FCal$($script:gFanUi[$t])").Text = Format-GCalLine $c
+    }
+    (G 'FCalResult').Visibility = $(if ($any) { 'Visible' } else { 'Collapsed' })
+}
+(G 'FCalBtn').Add_Click({
+    $p = $null; if ($sync.Data) { $p = $sync.Data.CalProgress }
+    if (($p -and $p.Active) -or ([DateTime]::Now - $script:gCalAsked).TotalSeconds -lt 4) {
+        $script:gCalAsked = [DateTime]::MinValue
+        Stop-FanCalibration
+    } else {
+        $script:gCalMsg = ''
+        $script:gCalAsked = [DateTime]::Now
+        Start-FanCalibration
+    }
+    Update-GFanCal
+})
+# UI tick: store a finished run or a stall-raised floor once, then show it
+# (ranges follow it)
+function Update-GFanCalResult {
+    $f = Sync-FanFloor
+    if ($null -ne $f -and -not ($sync.Data.CalProgress -and $sync.Data.CalProgress.Active)) { $script:gCalMsg = Format-GFloorRaise $f }
+    $r = Sync-FanCalibration
+    if ($null -ne $r) {
+        $script:gCalAsked = [DateTime]::MinValue
+        $script:gCalMsg = Format-GCalResult $r
+    }
+    if ($null -eq $f -and $null -eq $r) { return }
+    if ($script:shell.IsVisible -and (G 'PageFans').Visibility -eq 'Visible' -and $script:gFansMode) { Update-GlassFans $script:gFansMode }
+}
+
+# --- curve editor: four draggable points at 40/55/70/80 deg for the fan
+# picked above, in that fan's unit (% or RPM); Auto shows Vento's own curve.
 $script:gCurveKeys = 40, 55, 70, 80
 $script:gCurveDrag = $null
-$script:gCv = @{ L = 44; R = 18; T = 34; B = 26 }
-function Get-GCurveX([double]$t) { $w = (G 'CurveCanvas').ActualWidth; $script:gCv.L + ($t - 30) / 60.0 * ($w - $script:gCv.L - $script:gCv.R) }
-function Get-GCurveY([double]$d) { $h = (G 'CurveCanvas').ActualHeight; $script:gCv.T + (1 - $d / 100.0) * ($h - $script:gCv.T - $script:gCv.B) }
-function Get-GCurveVal([int]$k) { [int]$script:settings["curve$k"] }
-function Get-GCurveDuty([double]$t) {
-    $k = $script:gCurveKeys
-    if ($t -le $k[0]) { return Get-GCurveVal $k[0] }
-    if ($t -ge $k[3]) { return Get-GCurveVal $k[3] }
-    for ($i = 0; $i -lt 3; $i++) {
-        if ($t -le $k[$i + 1]) { $a = Get-GCurveVal $k[$i]; $b = Get-GCurveVal $k[$i + 1]; return $a + ($b - $a) * ($t - $k[$i]) / ($k[$i + 1] - $k[$i]) }
+$script:gCv = @{ L = 44; R = 18; T = 34; B = 26; Unit = 'pct'; YMax = 100.0; Lo = 20; Step = 1 }
+function Get-GCurveUnit { Get-GFanUnit $script:settings 'curve' $script:gCurveTarget }
+# axis and drag limits for the picked fan
+function Set-GCurveSpec {
+    $t = $script:gCurveTarget; $u = Get-GCurveUnit
+    $script:gCv.Unit = $u
+    if ($u -eq 'rpm') {
+        $r = Get-GFanRange $t 'rpm' $script:settings (Get-GFanSnap $t) $null
+        $top = [double]$r.Max
+        foreach ($k in $script:gCurveKeys) { $top = [math]::Max($top, [double]$script:settings[(Get-FanCurveKey $t 'rpm' $k)]) }
+        $script:gCv.YMax = [math]::Ceiling($top / 500) * 500
+        $script:gCv.Lo = [int]$r.Min; $script:gCv.Hi = [int]$r.Max; $script:gCv.Step = 10
+    } else {
+        $r = Get-GFanRange $t 'pct' $script:settings (Get-GFanSnap $t) $null
+        $script:gCv.YMax = 100.0; $script:gCv.Lo = [int]$r.Min; $script:gCv.Hi = 100; $script:gCv.Step = 1
     }
+}
+function Get-GCurveX([double]$t) { $w = (G 'CurveCanvas').ActualWidth; $script:gCv.L + ($t - 30) / 60.0 * ($w - $script:gCv.L - $script:gCv.R) }
+function Get-GCurveY([double]$d) { $h = (G 'CurveCanvas').ActualHeight; $script:gCv.T + (1 - $d / $script:gCv.YMax) * ($h - $script:gCv.T - $script:gCv.B) }
+function Get-GCurveVal([int]$k) {
+    $u = $script:gCv.Unit; if ($u -eq 'auto') { $u = 'pct' }
+    [int]$script:settings[(Get-FanCurveKey $script:gCurveTarget $u $k)]
+}
+# the line that is drawn: the four points, or Vento's curve over its floor
+function Get-GCurvePoints {
+    if ($script:gCv.Unit -eq 'auto') {
+        $fl = $script:gCv.Lo
+        $sp = Get-FanSmartPoints $script:gCurveTarget
+        $o = @(); foreach ($q in $sp) { $o += , @([double]$q[0], [double][math]::Max($fl, [double]$q[1])) }
+        return , $o
+    }
+    return , @($script:gCurveKeys | ForEach-Object { , @([double]$_, [double](Get-GCurveVal $_)) })
+}
+function Format-GCurveVal([double]$v) { $(if ($script:gCv.Unit -eq 'rpm') { '{0:0}' -f $v } else { '{0:0}%' -f $v }) }
+function Update-GCurveHead {
+    $t = $script:gCurveTarget; $u = Get-GCurveUnit
+    $was = $script:gFansLoading; $script:gFansLoading = $true
+    try {
+        (G 'FCvCpu').IsChecked = ($t -eq 'cpu'); (G 'FCvCase').IsChecked = ($t -eq 'case'); (G 'FCvGpu').IsChecked = ($t -eq 'gpu')
+        (G 'FCuAuto').IsChecked = ($u -eq 'auto'); (G 'FCuPct').IsChecked = ($u -eq 'pct'); (G 'FCuRpm').IsChecked = ($u -eq 'rpm')
+    } finally { $script:gFansLoading = $was }
+    (G 'CurveTitle').Text = $(switch ($t) { 'cpu' { 'CPU fan curve' } 'gpu' { 'Graphics card curve' } default { 'Case fan curve' } })
+    if ($u -eq 'auto') { (G 'CurveHint').Text = 'Vento runs this fan on its own curve. Pick % or RPM to draw yours.' }
+    else {
+        (G 'CurveHint').Text = $(switch ($t) {
+            'cpu' { 'Drag a point up or down. The CPU fan follows the CPU temperature.' }
+            'gpu' { 'Drag a point up or down. The card''s fans follow the GPU temperature.' }
+            default { 'Drag a point up or down. Case fans follow the hotter of CPU and GPU.' } })
+    }
+    (G 'CurveReset').Visibility = $(if ($u -eq 'auto') { 'Collapsed' } else { 'Visible' })
 }
 function Show-GlassCurve {
     $c = G 'CurveCanvas'; $c.Children.Clear()
     $w = $c.ActualWidth; $h = $c.ActualHeight; if ($w -le 0) { return }
+    Set-GCurveSpec
     $deg = [char]0xB0
-    foreach ($d in 0, 25, 50, 75, 100) {
+    $rpm = ($script:gCv.Unit -eq 'rpm')
+    foreach ($f in 0, 0.25, 0.5, 0.75, 1) {
+        $d = $f * $script:gCv.YMax
         $y = Get-GCurveY $d
         $gl = New-Object System.Windows.Shapes.Line
         $gl.X1 = $script:gCv.L; $gl.X2 = $w - $script:gCv.R; $gl.Y1 = [math]::Round($y) + 0.5; $gl.Y2 = $gl.Y1; $gl.Stroke = Get-GBrush '#FFFFFF' 0x12
         [void]$c.Children.Add($gl)
-        Add-GText $c "$d%" 0 ($y - 8)
+        Add-GText $c $(if ($rpm) { '{0:0}' -f $d } else { '{0:0}%' -f $d }) 0 ($y - 8)
     }
     for ($t = 30; $t -le 90; $t += 10) { Add-GText $c "$t$deg" ((Get-GCurveX $t) - 9) ($h - $script:gCv.B + 8) }
-    $pts = @(, @(30, (Get-GCurveVal 40))) + @($script:gCurveKeys | ForEach-Object { , @($_, (Get-GCurveVal $_)) }) + @(, @(90, (Get-GCurveVal 80)))
+    $cp = Get-GCurvePoints
+    $pts = @(, @(30, $cp[0][1])) + @($cp) + @(, @(90, $cp[$cp.Count - 1][1]))
     $line = 'M ' + (($pts | ForEach-Object { Format-GPt (Get-GCurveX $_[0]) (Get-GCurveY $_[1]) }) -join ' L ')
     $g = New-Object System.Windows.Media.LinearGradientBrush
     $g.StartPoint = '0,0'; $g.EndPoint = '0,1'
@@ -4534,13 +5995,16 @@ function Show-GlassCurve {
     $l = New-Object System.Windows.Shapes.Path
     $l.Data = [System.Windows.Media.Geometry]::Parse($line); $l.Stroke = Get-GBrush $script:acc.Light2; $l.StrokeThickness = 2; $l.StrokeLineJoin = 'Round'
     [void]$c.Children.Add($l)
-    # where the engine is reading right now (hotter of CPU / GPU) and the speed it buys
+    # where this fan's temperature is right now and the speed it buys
     $d0 = $sync.Data; $tNow = $null
-    if ($d0) { foreach ($v in @($d0.CpuTemp, $d0.GpuTemp)) { if ($null -ne $v -and ($null -eq $tNow -or [double]$v -gt $tNow)) { $tNow = [double]$v } } }
+    if ($d0) {
+        $src = $(switch ($script:gCurveTarget) { 'cpu' { @($d0.CpuTemp) } 'gpu' { @($d0.GpuTemp) } default { @($d0.CpuTemp, $d0.GpuTemp) } })
+        foreach ($v in $src) { if ($null -ne $v -and ($null -eq $tNow -or [double]$v -gt $tNow)) { $tNow = [double]$v } }
+    }
     if ($null -ne $tNow) {
-        $tc = [math]::Max(30, [math]::Min(90, $tNow)); $now = Get-GCurveDuty $tNow; $bx = Get-GCurveX $tc
+        $tc = [math]::Max(30, [math]::Min(90, $tNow)); $now = Get-CurvePoint $tNow $cp; $bx = Get-GCurveX $tc
         $vl = New-Object System.Windows.Shapes.Line
-        $vl.X1 = $bx; $vl.X2 = $bx; $vl.Y1 = Get-GCurveY 100; $vl.Y2 = Get-GCurveY 0; $vl.Stroke = Get-GBrush '#FFFFFF' 0x55
+        $vl.X1 = $bx; $vl.X2 = $bx; $vl.Y1 = Get-GCurveY $script:gCv.YMax; $vl.Y2 = Get-GCurveY 0; $vl.Stroke = Get-GBrush '#FFFFFF' 0x55
         $vl.StrokeDashArray = New-Object System.Windows.Media.DoubleCollection (, [double[]]@(3, 3))
         [void]$c.Children.Add($vl)
         $bd = New-Object System.Windows.Shapes.Ellipse
@@ -4548,11 +6012,12 @@ function Show-GlassCurve {
         [System.Windows.Controls.Canvas]::SetLeft($bd, $bx - 5); [System.Windows.Controls.Canvas]::SetTop($bd, (Get-GCurveY $now) - 5)
         [void]$c.Children.Add($bd)
         $lbl = New-Object System.Windows.Controls.TextBlock
-        $lbl.Text = ('Now {0:0}{1}  {2}  {3:0}%' -f $tNow, $deg, [char]0x2192, $now); $lbl.Style = $script:app.FindResource('Caption'); $lbl.Foreground = Get-GBrush '#FFFFFF'
+        $lbl.Text = ('Now {0:0}{1}  {2}  {3}' -f $tNow, $deg, [char]0x2192, $(if ($rpm) { '{0:0} RPM' -f $now } else { '{0:0}%' -f $now })); $lbl.Style = $script:app.FindResource('Caption'); $lbl.Foreground = Get-GBrush '#FFFFFF'
         if ($bx -gt $w - 170) { [System.Windows.Controls.Canvas]::SetLeft($lbl, $bx - 160) } else { [System.Windows.Controls.Canvas]::SetLeft($lbl, $bx + 8) }
-        [System.Windows.Controls.Canvas]::SetTop($lbl, (Get-GCurveY 100) - 28)
+        [System.Windows.Controls.Canvas]::SetTop($lbl, (Get-GCurveY $script:gCv.YMax) - 28)
         [void]$c.Children.Add($lbl)
     }
+    if ($script:gCv.Unit -eq 'auto') { return }
     foreach ($k in $script:gCurveKeys) {
         $x = Get-GCurveX $k; $y = Get-GCurveY (Get-GCurveVal $k)
         $th = New-Object System.Windows.Controls.Grid
@@ -4563,14 +6028,23 @@ function Show-GlassCurve {
         [System.Windows.Controls.Canvas]::SetLeft($th, $x - 11); [System.Windows.Controls.Canvas]::SetTop($th, $y - 11)
         [void]$c.Children.Add($th)
         $v = New-Object System.Windows.Controls.TextBlock
-        $v.Text = '{0}%' -f (Get-GCurveVal $k); $v.Style = $script:app.FindResource('BodyStrong'); $v.FontSize = 12; $v.Width = 30; $v.TextAlignment = 'Center'
-        [System.Windows.Controls.Canvas]::SetLeft($v, $x - 15); [System.Windows.Controls.Canvas]::SetTop($v, $y - 32)
+        $v.Text = Format-GCurveVal (Get-GCurveVal $k); $v.Style = $script:app.FindResource('BodyStrong'); $v.FontSize = 12; $v.Width = 40; $v.TextAlignment = 'Center'
+        [System.Windows.Controls.Canvas]::SetLeft($v, $x - 20); [System.Windows.Controls.Canvas]::SetTop($v, $y - 32)
         [void]$c.Children.Add($v)
     }
+}
+# a dragged point's new value: snapped to the unit's step and kept between
+# its neighbours and inside the fan's range (a curve never dips)
+function Get-GCurveDragVal([int]$i, [double]$raw, [int[]]$vals, [int]$lo, [int]$hi, [int]$step) {
+    $min = $(if ($i -gt 0) { $vals[$i - 1] } else { $lo })
+    $max = $(if ($i -lt $vals.Count - 1) { $vals[$i + 1] } else { $hi })
+    $v = [int]([math]::Round($raw / $step) * $step)
+    return [int][math]::Max([math]::Max($lo, $min), [math]::Min([math]::Min($hi, $max), $v))
 }
 $script:gCurveCanvas = G 'CurveCanvas'
 $script:gCurveCanvas.Add_MouseLeftButtonDown({
     param($s, $e)
+    if ($script:gCv.Unit -eq 'auto') { return }
     $p = $e.GetPosition($script:gCurveCanvas)
     foreach ($k in $script:gCurveKeys) {
         if ([math]::Abs($p.X - (Get-GCurveX $k)) -lt 16 -and [math]::Abs($p.Y - (Get-GCurveY (Get-GCurveVal $k))) -lt 16) {
@@ -4580,40 +6054,127 @@ $script:gCurveCanvas.Add_MouseLeftButtonDown({
 })
 $script:gCurveCanvas.Add_MouseMove({
     param($s, $e)
-    if ($null -eq $script:gCurveDrag) { return }
+    if ($null -eq $script:gCurveDrag -or $script:gCv.Unit -eq 'auto') { return }
     $p = $e.GetPosition($script:gCurveCanvas)
     $h = $script:gCurveCanvas.ActualHeight
-    $d = [math]::Round((1 - ($p.Y - $script:gCv.T) / ($h - $script:gCv.T - $script:gCv.B)) * 100)
-    # a curve never dips: each point stays between its neighbours; the engine
-    # never runs case fans under 20%
+    $raw = (1 - ($p.Y - $script:gCv.T) / ($h - $script:gCv.T - $script:gCv.B)) * $script:gCv.YMax
+    $vals = [int[]]@($script:gCurveKeys | ForEach-Object { Get-GCurveVal $_ })
     $i = [array]::IndexOf($script:gCurveKeys, $script:gCurveDrag)
-    $min = $(if ($i -gt 0) { Get-GCurveVal $script:gCurveKeys[$i - 1] } else { 20 })
-    $max = $(if ($i -lt 3) { Get-GCurveVal $script:gCurveKeys[$i + 1] } else { 100 })
-    $v = [int][math]::Max([math]::Max(20, $min), [math]::Min($max, $d))
-    if ($v -ne (Get-GCurveVal $script:gCurveDrag)) { Apply-ModeSetting "curve$($script:gCurveDrag)" $v; Show-GlassCurve }
+    $v = Get-GCurveDragVal $i $raw $vals $script:gCv.Lo $script:gCv.Hi $script:gCv.Step
+    if ($v -ne $vals[$i]) { Apply-ModeSetting (Get-FanCurveKey $script:gCurveTarget $script:gCv.Unit $script:gCurveDrag) $v; Show-GlassCurve }
 })
 $script:gCurveCanvas.Add_MouseLeftButtonUp({ $script:gCurveDrag = $null; $script:gCurveCanvas.ReleaseMouseCapture(); Show-GlassCurve })
 $script:gCurveCanvas.Add_SizeChanged({ if ((G 'CurvePanel').IsVisible) { Show-GlassCurve } })
+foreach ($n in 'FCvCpu', 'FCvCase', 'FCvGpu') {
+    (G $n).Add_Click({ param($s, $e)
+        if ($script:gFansLoading) { return }
+        $script:gCurveTarget = [string]$s.Tag
+        Update-GCurveHead; Show-GlassCurve
+    })
+}
+foreach ($n in 'FCuAuto', 'FCuPct', 'FCuRpm') {
+    (G $n).Add_Click({ param($s, $e)
+        if ($script:gFansLoading) { return }
+        Set-GSetting (Get-FanUnitKey 'curve' $script:gCurveTarget) ([string]$s.Tag)
+        Update-GCurveHead; Show-GlassCurve
+    })
+}
+# Reset puts the picked fan's curve back: its unit and both sets of points
+function Get-GCurveResetKeys([string]$t) {
+    $k = @(Get-FanUnitKey 'curve' $t)
+    foreach ($u in 'pct', 'rpm') { foreach ($p in $script:gCurveKeys) { $k += Get-FanCurveKey $t $u $p } }
+    return , $k
+}
 (G 'CurveReset').Add_Click({
     $defaults = Get-DefaultSettings
-    foreach ($k in $script:gCurveKeys) { Apply-ModeSetting "curve$k" ([int]$defaults["curve$k"]) }
-    Show-GlassCurve
+    foreach ($k in (Get-GCurveResetKeys $script:gCurveTarget)) { Set-GSetting $k $defaults[$k] }
+    Update-GCurveHead; Show-GlassCurve
 })
+
+# --- Settings: case fan group, one switch per motherboard header ---
+# The CPU fan header is never listed; the last member can't be switched off.
+function Get-GCaseHeaders {
+    $h = $null; if ($sync.Data) { $h = $sync.Data.FanHeaders }
+    return , @(@($h) | Where-Object { $_ -and [string]$_.Role -ne 'cpu' -and [string]$_.Name -ne [string]$script:settings.cpuFanChannel })
+}
+function Get-GCaseGroupNext($group, [string]$name, [bool]$on) {
+    $g = @(@($group) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    if ($on) { if ($g -notcontains $name) { $g += $name } }
+    else { $g = @($g | Where-Object { $_ -ne $name }) }
+    if ($g.Count -eq 0) { return , @(@($group) | ForEach-Object { [string]$_ }) }
+    return , $g
+}
+$script:gCaseKey = $null
+function Show-GCaseGroup {
+    $rows = G 'CaseGroupRows'
+    $hs = Get-GCaseHeaders
+    $script:gCaseKey = (@($hs | ForEach-Object { [string]$_.Name }) -join '|') + '#' + (@($script:settings.caseGroup) -join '|')
+    $rows.Children.Clear(); $script:gCaseRpm = @{}
+    if ($hs.Count -eq 0) {
+        $t = New-Object System.Windows.Controls.TextBlock; $t.Text = 'Fan headers show up here once Vento reads the motherboard.'
+        $t.Style = $script:app.FindResource('Caption'); $t.Margin = '0,6,0,10'
+        [void]$rows.Children.Add($t); return
+    }
+    $group = @($script:settings.caseGroup)
+    for ($i = 0; $i -lt $hs.Count; $i++) {
+        $hd = $hs[$i]; $nm = [string]$hd.Name
+        $g = New-Object System.Windows.Controls.Grid; $g.MinHeight = 52
+        foreach ($w in '*', 'Auto') {
+            $cd = New-Object System.Windows.Controls.ColumnDefinition
+            $cd.Width = $(if ($w -eq '*') { New-Object System.Windows.GridLength 1, 'Star' } else { [System.Windows.GridLength]::Auto }); $g.ColumnDefinitions.Add($cd)
+        }
+        $sp = New-Object System.Windows.Controls.StackPanel; $sp.VerticalAlignment = 'Center'
+        $t = New-Object System.Windows.Controls.TextBlock; $t.Text = $nm; $t.Style = $script:app.FindResource('Body'); [void]$sp.Children.Add($t)
+        $r = New-Object System.Windows.Controls.TextBlock; $r.Style = $script:app.FindResource('Caption')
+        $r.Text = $(if ($null -ne $hd.Rpm) { '{0} RPM' -f [int]$hd.Rpm } else { 'No speed reading' })
+        [void]$sp.Children.Add($r); $script:gCaseRpm[$nm] = $r
+        $cb = New-Object System.Windows.Controls.CheckBox; $cb.Style = $script:app.FindResource('ToggleSwitch'); $cb.VerticalAlignment = 'Center'
+        [System.Windows.Controls.Grid]::SetColumn($cb, 1)
+        $cb.IsChecked = ($group -contains $nm); $cb.Tag = $nm
+        $cb.Add_Click({ param($s, $e)
+            $next = Get-GCaseGroupNext $script:settings.caseGroup ([string]$s.Tag) ([bool]$s.IsChecked)
+            Set-GSetting 'caseGroup' $next
+            Show-GCaseGroup
+        })
+        [void]$g.Children.Add($sp); [void]$g.Children.Add($cb)
+        [void]$rows.Children.Add($g)
+        if ($i -lt $hs.Count - 1) { $dv = New-Object System.Windows.Controls.Border; $dv.Height = 1; $dv.Background = $script:app.FindResource('DividerBrush'); [void]$rows.Children.Add($dv) }
+    }
+}
+# live speeds; the list is rebuilt only when the headers or the group change
+function Update-GCaseGroupLive {
+    $hs = Get-GCaseHeaders
+    $key = (@($hs | ForEach-Object { [string]$_.Name }) -join '|') + '#' + (@($script:settings.caseGroup) -join '|')
+    if ($key -ne $script:gCaseKey) { Show-GCaseGroup; return }
+    foreach ($hd in $hs) {
+        $r = $script:gCaseRpm[[string]$hd.Name]
+        if ($r) { $r.Text = $(if ($null -ne $hd.Rpm) { '{0} RPM' -f [int]$hd.Rpm } else { 'No speed reading' }) }
+    }
+}
+$script:gCaseRpm = @{}
 
 # --- activity chart: the same 10-minute fan history the legacy graph used ---
 function Show-GlassFansChart {
     $c = G 'FansChart'; $c.Children.Clear()
     if ($c.ActualWidth -le 0 -or $script:histFanCpu.Count -lt 2) { return }
     $mx = 800.0
-    foreach ($h in @($script:histFanCpu, $script:histFanCase)) { if ($h.Count) { $mx = [math]::Max($mx, ($h | Measure-Object -Maximum).Maximum) } }
+    foreach ($h in @($script:histFanCpu, $script:histFanCase, $script:histFanGpu)) { if ($h.Count) { $mx = [math]::Max($mx, ($h | Measure-Object -Maximum).Maximum) } }
     $hi = [math]::Ceiling($mx * 1.1 / 100) * 100
     Add-GHLine $c 2 '#FFFFFF' 0x10; Add-GHLine $c ($c.ActualHeight - 2) '#FFFFFF' 0x10
     Add-GText $c ('{0} rpm' -f $hi) 0 4 -Right
     # every 4th sample keeps the path light: 300 points over 10 minutes
     $cpu = New-Object 'System.Collections.Generic.List[double]'; $case = New-Object 'System.Collections.Generic.List[double]'
-    for ($i = 0; $i -lt $script:histFanCpu.Count; $i += 4) { $cpu.Add($script:histFanCpu[$i]); $case.Add($script:histFanCase[$i]) }
+    $gpu = New-Object 'System.Collections.Generic.List[double]'
+    $hasGpu = ($script:histFanGpu.Count -eq $script:histFanCpu.Count)
+    for ($i = 0; $i -lt $script:histFanCpu.Count; $i += 4) {
+        $cpu.Add($script:histFanCpu[$i]); $case.Add($script:histFanCase[$i])
+        if ($hasGpu) { $gpu.Add($script:histFanGpu[$i]) }
+    }
     Add-GSeries $c $cpu '#FFFFFF' 0 $hi 0x18 1.6
     Add-GSeries $c $case $script:acc.Light2 0 $hi 0x40 2
+    # the graphics card: accent text colour, line only
+    if ($hasGpu -and $script:gpuFanSeen) { Add-GSeries $c $gpu $script:acc.Light3 0 $hi 0 1.6 }
+    (G 'FansLegendGpu').Visibility = $(if ($script:gpuFanSeen) { 'Visible' } else { 'Collapsed' })
 }
 
 # --- Glass: Alerts -------------------------------------------------------------
@@ -5375,6 +6936,7 @@ $script:shell.Add_PreviewKeyDown({ param($s, $e)
 
 function Update-GlassSettings {
     Show-GHotkeys
+    Show-GCaseGroup
     Update-GSettingsExtra
     (G 'StartWin').IsChecked = [bool](Test-AutoStart)
     (G 'KeepTray').IsChecked = [bool]$script:settings.closeToTray
@@ -5511,14 +7073,22 @@ function Update-GFlyout($d) {
         if ($tag) { $rb = F "Q$tag"; if (-not $rb.IsChecked) { $rb.IsChecked = $true } }
         (F 'QOverlay').IsChecked = ([string]$script:settings.osdMode -ne 'off')
         $key = $script:flyCaseKey[[string]$d.ActiveMode]
+        if ($key -and (Get-GFanUnit $script:settings ([string]$d.ActiveMode) 'case') -ne 'pct') { $key = $null }
         $sl = F 'QCase'
         if ($key) {
             $sl.IsEnabled = $true
-            if (-not $sl.IsMouseCaptureWithin) { $sl.Value = [double]$script:settings[$key] }
-            (F 'QCaseV').Text = '{0}%' -f [int]$sl.Value
+            $fc = Get-GFanSnap 'case'
+            # the engine's floor, as on the Fans page: lower values never reach the fans
+            $sl.Minimum = [double](Get-GFanRange 'case' 'pct' $script:settings $fc $null).Min
+            if (-not $sl.IsMouseCaptureWithin) {
+                $sl.Value = [double]$script:settings[$key]
+                # what the fans really get (a boost or a rest included)
+                (F 'QCaseV').Text = $(if ($fc -and $null -ne $fc.Duty) { '{0}%' -f [int]$fc.Duty } else { '{0}%' -f [int]$sl.Value })
+            }
         } else {
             $sl.IsEnabled = $false
-            (F 'QCaseV').Text = $(if ($null -ne $d.CurveTarget) { '{0}%' -f $d.CurveTarget } else { 'Auto' })
+            $fc = Get-GFanSnap 'case'
+            (F 'QCaseV').Text = $(if ($fc -and $null -ne $fc.Duty) { '{0}%' -f [int]$fc.Duty } else { 'Auto' })
         }
     } finally { $script:flySync = $false }
     (F 'FBoard').Text = $(if ($null -ne $d.MbTemp) { 'Board {0}{1}' -f [int]$d.MbTemp, $deg } else { '' })
@@ -11600,6 +13170,11 @@ function Get-VentoApiState {
         $hero.hist = @($pts)
     }
     # What each fan is being asked for, as on the Home page's Fans card.
+    # Kept exactly as in 1.9.1 for existing companions: duty.case / duty.cpu
+    # are the SETTING values (quietCase.. perfCpu, boostCase, the curve
+    # target), not what the fans get. With per-fan control the engine applies more
+    # (the start-duty floor, an RPM target, a rest in Quiet): the applied
+    # duty is fans.<cpu|case|gpu>.duty below - read that for the real value.
     $mode = [string]$d.ActiveMode
     $caseDuty = $(switch ($mode) {
         'quiet' { [int]$script:settings.quietCase } 'normal' { [int]$script:settings.normalCase } 'performance' { [int]$script:settings.perfCase }
@@ -11608,6 +13183,18 @@ function Get-VentoApiState {
         case = $(if ($d.BoostActive) { [int]$script:settings.boostCase } else { $caseDuty })
         caseKind = $(if ($d.BoostActive) { 'boost' } elseif ($mode -eq 'curve') { 'curve' } elseif ($mode -eq 'auto') { 'auto' } else { 'set' })
         cpu = $(if ($mode -eq 'performance') { [int]$script:settings.perfCpu } else { $null })
+    }
+    # Per-fan state from the worker's control pass. unit: auto | pct | rpm |
+    # hardware (BIOS / card in charge); target: duty % for auto/pct, RPM for
+    # rpm, 0 while stopped in Quiet; duty: the APPLIED duty, the % last
+    # written to the fans (null = hardware).
+    $fans = [ordered]@{}
+    $fd = $d.Fans
+    foreach ($k in @('cpu', 'case', 'gpu')) {
+        $f = $null
+        if ($fd -is [hashtable]) { $f = $fd[$k] }
+        if ($null -eq $f) { $fans[$k] = [ordered]@{ rpm = $null; duty = $null; unit = 'hardware'; target = $null }; continue }
+        $fans[$k] = [ordered]@{ rpm = $f.Rpm; duty = $f.Duty; unit = [string]$f.Unit; target = $f.Target }
     }
     $devices = @(Get-DevSorted | ForEach-Object { [ordered]@{ name = [string]$_.Name; battery = $_.Battery; apple = [bool]$_.Apple } })
     $profiles = @(Get-VentoProfiles | ForEach-Object { [ordered]@{ name = [string]$_.Name; color = [string]$_.Color; fan = [string]$_.Fan; display = [string]$_.Display } })
@@ -11623,7 +13210,7 @@ function Get-VentoApiState {
         ram = [ordered]@{ load = $d.RamLoad; temp = $d.RamTemp }
         caseFan = $d.CaseFan; curveTarget = $d.CurveTarget
         fps = $fps
-        hero = $hero; duty = $duty; devices = $devices
+        hero = $hero; duty = $duty; fans = $fans; devices = $devices
         profile = [string]$script:settings.ventoProfile; profiles = $profiles
         display = [string]$script:settings.monProfile; displays = $displays
         monitors = (Get-ApiMonitors)
@@ -11987,6 +13574,8 @@ $script:histSsd = New-Object 'System.Collections.Generic.List[double]'
 $script:histMb  = New-Object 'System.Collections.Generic.List[double]'
 $script:histFanCpu  = New-Object 'System.Collections.Generic.List[double]'
 $script:histFanCase = New-Object 'System.Collections.Generic.List[double]'
+$script:histFanGpu  = New-Object 'System.Collections.Generic.List[double]'   # first graphics card fan (Fans page chart only)
+$script:gpuFanSeen  = $false
 $script:histTick = 0
 $script:fanMax = 864.0
 function Update-Spark($list, $poly, $box, $fillPoly = $null) {
@@ -12290,6 +13879,12 @@ $script:timer.Add_Tick({
         if ($null -ne $lastK) { $vk = $lastK * 0.72 + $vk * 0.28 }
         [void]$script:histFanCpu.Add($vc);  if ($script:histFanCpu.Count  -gt 1200) { $script:histFanCpu.RemoveAt(0) }
         [void]$script:histFanCase.Add($vk); if ($script:histFanCase.Count -gt 1200) { $script:histFanCase.RemoveAt(0) }
+        # the graphics card's fan, in the same lockstep (the Fans page chart)
+        if ($null -ne $d.GpuFan1) { $script:gpuFanSeen = $true }
+        $lastG = if ($script:histFanGpu.Count) { $script:histFanGpu[$script:histFanGpu.Count - 1] } else { $null }
+        $vg = if ($null -ne $d.GpuFan1) { [double]$d.GpuFan1 } elseif ($null -ne $lastG) { [double]$lastG } else { 0.0 }
+        if ($null -ne $lastG) { $vg = $lastG * 0.72 + $vg * 0.28 }
+        [void]$script:histFanGpu.Add($vg); if ($script:histFanGpu.Count -gt 1200) { $script:histFanGpu.RemoveAt(0) }
         if ($script:histTick % 4 -eq 0 -or ($vc * 1.08) -gt $script:fanMax -or ($vk * 1.08) -gt $script:fanMax) {
             $fmax = 800.0
             if ($script:histFanCpu.Count)  { $fmax = [math]::Max($fmax, ($script:histFanCpu  | Measure-Object -Maximum).Maximum) }
@@ -12305,6 +13900,9 @@ $script:timer.Add_Tick({
 
     # --- AirPods battery: fold in new packets, keep the watcher alive ---
     try { Update-PodsTick } catch { }
+
+    # --- a finished fan calibration is stored once, window open or not ---
+    try { Update-GFanCalResult } catch { $sync.TickError = "fan calibration result: $($_.Exception.Message)" }
 
     # --- the Glass window draws from the same data ---
     try { Update-Glass $d } catch { }

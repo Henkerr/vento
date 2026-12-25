@@ -6,6 +6,43 @@ Downloads for every release are on the [releases page](https://github.com/Henker
 
 ---
 
+## 1.10.0 — 2026-12-25
+
+Every fan can now be set on its own, and Auto runs on Vento's own curves.
+
+### Added
+- **CPU, case and graphics card fans, each on its own.** In Quiet, Normal and Performance
+  a fan takes Auto, a percentage or a target RPM that Vento holds. Graphics card fans need an
+  NVIDIA card.
+- **A curve per fan** in Curve mode, in percent or RPM.
+- **Fan calibration** on the Fans page: about a minute at rising speeds finds the lowest
+  speed each fan can hold. Worth running once after the update.
+- **Case fan group** in Settings: choose which motherboard fan headers run as case fans.
+- **Quiet can rest the case fans** while the PC is cool, when they are set to Auto.
+
+### Changed
+- **Auto now uses Vento's curves** for the CPU, case and NVIDIA card fans. It used to leave
+  them to the BIOS and the card, so your fans may sound different after the update.
+- In the other modes, a CPU or NVIDIA card fan you haven't set follows Vento's curve too.
+  Your saved case fan and Performance values are kept.
+- Until you calibrate, motherboard fans stay at 35 % or more, because some fans stall below that.
+- Above the temperature limits the CPU and case fans run at full speed until the PC has cooled
+  down, in Auto as well. The graphics card takes its own fan back.
+- NVIDIA cards that stop their fans when idle now keep them turning at 30 % or more.
+
+### Fixed
+- Vento could take a pump or the wrong header for the CPU or case fan on boards that name
+  their headers. It now goes by the names and never picks a pump by itself.
+- A temperature sensor that reports 0 no longer counts as a cool PC, and a fan that loses its
+  temperature goes back to the BIOS or the card after 10 seconds.
+
+### Good to know
+- Some boards only number their headers ("Fan #1", "Fan #2"), and Vento can't tell which one
+  is a pump. With a liquid cooler, check your fans after the update. The README shows how to
+  leave a header to the BIOS.
+
+---
+
 ## 1.9.1 — 2026-11-17
 
 Companion apps can now see each display's input and switch it, so a tablet button can flip a monitor between the PC and a console. A switch made this way skips the 12-second safety revert, since the companion stays reachable whatever the display shows.

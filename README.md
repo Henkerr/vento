@@ -30,21 +30,27 @@ stream — so FPS works on any GPU without a vendor SDK.
 
 - **Live dashboard** — CPU, GPU, SSD (hottest drive) and motherboard temperatures with
   color-coded bars and 10-minute history sparklines, plus CPU / case / GPU fan RPM.
-- **Five modes** — Quiet, Normal, Performance, Curve (a fan curve over 40/55/70/80 °C
-  points), Auto (BIOS curve). Switchable from the window or the tray; the last mode is
-  restored at launch, and re-applied automatically after the PC wakes from sleep.
+- **Five modes** — Quiet, Normal, Performance, Curve (your own curve over 40/55/70/80 °C
+  points), Auto (Vento's built-in curves). Switchable from the window or the tray; the last
+  mode is restored at launch, and re-applied automatically after the PC wakes from sleep.
+- **Every fan on its own** — in Quiet, Normal and Performance the CPU fan, the case fans and
+  the graphics card fan (NVIDIA) each take Auto, a fixed percentage or a target RPM that
+  Vento holds. AMD and Intel cards keep their own fan control; Vento shows their speed.
+- **Fan calibration** — a one-minute run finds the lowest speed each fan can hold and its
+  top speed, so slow settings don't stall it.
 - **Cooling boost (Quiet mode)** — when CPU or GPU passes a threshold (default 75 °C) the
   case fans ramp up, then drop back to Quiet once temps fall below the resume threshold
   (default 65 °C). Hysteresis prevents oscillation.
 - **Game action** — sustained GPU load (default >80 % for 30 s) can switch to Performance
   or follow the Curve automatically, then return to your previous mode a couple of minutes
   after the game ends, with a configurable post-game cooldown. Or set it to do nothing.
-- **Mode panel** — the active mode's settings sit right under the selector (fan
-  percentages, boost temperatures, or curve points). Slider changes apply to the fans
+- **Mode panel** — the active mode's settings sit right under the selector (each fan's
+  speed, boost temperatures, or curve points). Slider changes apply to the fans
   instantly; a Reset restores that mode's defaults. A live graph tracks CPU and case fan
   RPM over the last 10 minutes.
-- **Safety guard** — in any manual mode, if CPU/GPU exceeds a hard limit (default 85/83 °C)
-  Vento forces Auto and warns you.
+- **Safety guard** — in any mode, if CPU/GPU exceeds a hard limit (default 85/83 °C) Vento
+  runs the CPU and case fans at full speed and leaves the graphics card fan to the card until
+  both have cooled down, then continues in Auto. You get a warning.
 
 ## In-game overlay
 
@@ -141,16 +147,22 @@ board and which temperature sensor feeds the BOARD card:
 }
 ```
 
-If a named channel doesn't exist, Vento falls back to the first/second fan channel it
-finds. All remaining channels are left on the BIOS default curve. `mbTempSensor` set to
+If a named channel doesn't exist, Vento goes by the header names your board reports and
+never picks a pump header by itself; on boards that only number their headers it takes the
+first two. Check them if you have a liquid cooler. Set either channel to `"none"` to leave
+that fan to the BIOS. All remaining channels stay on the BIOS curve. `mbTempSensor` set to
 `"auto"` picks a plausible SuperIO temperature sensor by name; set it to an exact sensor
 name (e.g. `"Temperature #3"`) to override.
 
 ## Safety notes
 
-- The case fan hub is never driven below 20 %, the CPU fan never below 30 %.
-- On exit (including crashes) all fan channels are handed back to the BIOS, and after the
-  PC wakes from sleep the active mode is re-applied so the fans don't stay on a BIOS curve.
+- The CPU fan never stops and is never driven below 30 %. Case fans only stop in Quiet,
+  set to Auto, while the PC is cool. Until you calibrate, motherboard fans stay at 35 % or more.
+- On exit all fan channels are handed back to the BIOS and the graphics card, and after the
+  PC wakes from sleep the active mode is re-applied. If Vento is ended from Task Manager the
+  fans keep their last speed: restart the PC to give them back to the BIOS.
+- A fan that follows a temperature goes back to the BIOS or the card when the reading is
+  missing for 10 seconds.
 - Display writes are limited to codes a monitor advertises; the manufacturer-private VCP
   range is never written.
 - Vento refuses to run alongside FanControl — two programs writing to the same SuperIO
