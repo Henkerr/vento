@@ -35,9 +35,21 @@ stream — so FPS works on any GPU without a vendor SDK.
   mode is restored at launch, and re-applied automatically after the PC wakes from sleep.
 - **Every fan on its own** — in Quiet, Normal and Performance the CPU fan, the case fans and
   the graphics card fan (NVIDIA) each take Auto, a fixed percentage or a target RPM that
-  Vento holds. AMD and Intel cards keep their own fan control; Vento shows their speed.
+  Vento holds. AMD cards can join in Settings (experimental, older cards only); Intel cards
+  keep their own fan control and Vento shows their speed.
+- **Case fans, together or one by one** — Case fans sets every case fan at once. Its arrow
+  opens the list of fans below it, where one switch turns them over to their own rows: each
+  then has its own speed, curve and Zero RPM (up to six), and Case fans is off. Switch back
+  and they all follow Case fans again.
+- **Real socket names** — Settings offers the fan sockets your board reports (CPU_FAN,
+  CHA_FAN1 ...). Boards don't say which header of the fan chip each one is, so **Identify**
+  runs one fan at full speed for a few seconds and you pick its socket; until then a header
+  keeps the name or number the board gives it. A header named after a pump keeps at least
+  60 % and never stops, and any header can stay with the BIOS.
 - **Fan calibration** — a one-minute run finds the lowest speed each fan can hold and its
   top speed, so slow settings don't stall it.
+- **Zero RPM** — case fans and graphics card that can stand still may stop below a temperature
+  you pick, on Auto and on curves. Calibration finds out which ones can.
 - **Cooling boost (Quiet mode)** — when CPU or GPU passes a threshold (default 75 °C) the
   case fans ramp up, then drop back to Quiet once temps fall below the resume threshold
   (default 65 °C). Hysteresis prevents oscillation.
@@ -50,7 +62,10 @@ stream — so FPS works on any GPU without a vendor SDK.
   RPM over the last 10 minutes.
 - **Safety guard** — in any mode, if CPU/GPU exceeds a hard limit (default 85/83 °C) Vento
   runs the CPU and case fans at full speed and leaves the graphics card fan to the card until
-  both have cooled down, then continues in Auto. You get a warning.
+  both have cooled down, then goes back to your mode. The Fans page says why a mode you
+  picked has to wait.
+- **100% means 100%** — a fan you set to 100% yourself (a fixed 100%, or a curve with every
+  point at 100%) stays there: heat, a game, Zero RPM or a lost sensor never slow it down.
 
 ## In-game overlay
 
@@ -130,14 +145,14 @@ build\build-exe.ps1     # compiles Vento.exe (launcher with icon + UAC manifest)
 ISCC.exe installer\vento.iss   # builds dist\VentoSetup.exe (Inno Setup 6)
 ```
 
-Tagging a release (`git tag v1.6.1 && git push --tags`) builds the installer and publishes
+Tagging a release (`git tag v1.13.0 && git push --tags`) builds the installer and publishes
 it via GitHub Actions. Release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Configuration
 
-Everything editable in the UI is stored in `settings.json` (created on first save). Three
-extra keys are file-only, for remapping which SuperIO channels drive which fans on your
-board and which temperature sensor feeds the BOARD card:
+Everything editable in the UI is stored in `settings.json` (created on first save). These
+keys say which SuperIO channels drive which fans on your board (Settings > Fans changes them
+for you) and, in the file only, which temperature sensor feeds the BOARD card:
 
 ```json
 {
@@ -149,20 +164,28 @@ board and which temperature sensor feeds the BOARD card:
 
 If a named channel doesn't exist, Vento goes by the header names your board reports and
 never picks a pump header by itself; on boards that only number their headers it takes the
-first two. Check them if you have a liquid cooler. Set either channel to `"none"` to leave
-that fan to the BIOS. All remaining channels stay on the BIOS curve. `mbTempSensor` set to
-`"auto"` picks a plausible SuperIO temperature sensor by name; set it to an exact sensor
-name (e.g. `"Temperature #3"`) to override.
+first two, which can be the wrong way round: check them with Identify. Set either channel to
+`"none"` to leave that fan to the BIOS. All remaining channels stay on the BIOS curve.
+`mbTempSensor` set to `"auto"` picks a plausible SuperIO temperature sensor by name; set it to
+an exact sensor name (e.g. `"Temperature #3"`) to override.
 
 ## Safety notes
 
+- While Vento runs, Vento drives the fans. When it ends, crashes, is killed or hangs, a small
+  helper process (`guard.ps1`) gives the motherboard its BIOS fan settings back and the
+  graphics card its own control. Without the helper, Zero RPM stays off.
+- `vento.log` (Settings > Fan log) records mode changes, stops, stalls, temperature trips and
+  every handover, plus a status line a minute. It stays on your PC and is capped at about 2 MB.
 - The CPU fan never stops and is never driven below 30 %. Case fans only stop in Quiet,
-  set to Auto, while the PC is cool. Until you calibrate, motherboard fans stay at 35 % or more.
+  set to Auto, while the PC is cool, or where you turn Zero RPM on. Until you calibrate,
+  motherboard fans stay at 35 % or more.
 - On exit all fan channels are handed back to the BIOS and the graphics card, and after the
-  PC wakes from sleep the active mode is re-applied. If Vento is ended from Task Manager the
-  fans keep their last speed: restart the PC to give them back to the BIOS.
+  PC wakes from sleep the active mode is re-applied. Only if the helper is ended together with
+  Vento do the fans keep their last speed, until Vento starts again or the PC restarts.
 - A fan that follows a temperature goes back to the BIOS or the card when the reading is
-  missing for 10 seconds.
+  missing for 10 seconds (one you set to 100% stays at 100%).
+- The risky end is the low one: a graphics card fan is never driven below 30 %, and only stops
+  where calibration saw that it can and you turned Zero RPM on.
 - Display writes are limited to codes a monitor advertises; the manufacturer-private VCP
   range is never written.
 - Vento refuses to run alongside FanControl — two programs writing to the same SuperIO
@@ -170,8 +193,8 @@ name (e.g. `"Temperature #3"`) to override.
 
 ## How it works
 
-One script, a few threads: an MTA runspace owns LibreHardwareMonitor exclusively (polling
-sensors and applying modes), a dedicated runspace serializes DDC/CI monitor traffic, a
+One script, a few threads, and the small fan guard process described above: an MTA runspace
+owns LibreHardwareMonitor exclusively (polling sensors and applying modes), a dedicated runspace serializes DDC/CI monitor traffic, a
 real-time ETW consumer counts frame presents, and the STA thread runs the WPF window,
 overlay and tray icon. They communicate through a synchronized hashtable — the UI never
 touches the hardware directly.

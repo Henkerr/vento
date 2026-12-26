@@ -6,6 +6,66 @@ Downloads for every release are on the [releases page](https://github.com/Henker
 
 ---
 
+## 1.13.0 — 2026-12-26
+
+Case fans sets them all, or every case fan has its own speed.
+
+### Changed
+- **Case fans sets all case fans, or each has its own speed.** One switch turns that over: the
+  fans start from their speed now and Case fans is off until you switch back. Quiet's rest and
+  boost work for them as before.
+- The list under Case fans folds away with an arrow, and a fan shows once, not twice.
+- Settings from 1.12.0 with one case fan on its own open with every fan on its own, at the
+  same speeds.
+
+---
+
+## 1.12.0 — 2026-12-26
+
+Case fans is the main control, and fan names come from the board.
+
+### Added
+- **Case fans as the main control.** The Fans page lists every case fan under Case fans. They
+  follow it until you switch one on for its own speed, which starts from what it was doing.
+- **Socket names from the board.** The fan names in Settings come from the sockets your board
+  reports (CPU_FAN, CHA_FAN1 ...), matched with Identify. The log lists them.
+
+### Changed
+- The Case fans row always goes by that name, also when it drives a single fan.
+
+---
+
+## 1.11.0 — 2026-12-26
+
+Fans that can stop may rest, every header can be set on its own, and your settings hold.
+
+### Added
+- **Zero RPM.** Case fans, single headers and the graphics card can rest below a temperature
+  you pick. Only fans the calibration saw standing still at 0% may, never the CPU fan or a pump.
+- **Headers on their own.** Each motherboard fan header can join the case group, get its own row
+  with its own speeds and curve, or stay with the BIOS.
+- **Identify a fan header** (Settings > Fans): one fan runs at full speed for a few seconds, so
+  you see which one it is. Give it a name (CF1, Rear, AIO pump); the Fans page and the log use it.
+- **Pick the CPU fan's header** in Settings; it trades places with the old one. Many boards only
+  number their headers, and Vento's first guess can be a case fan.
+- Headers without a fan are left out of the list until you ask for them.
+- **Boards with more than one fan chip**, and opt-in fan control for older Radeon cards.
+- **Fan guard.** A small helper process gives the fans back to the BIOS and the card when Vento
+  crashes, hangs or is killed.
+- **Fan log** (Settings > Fan log): mode changes, stops, stalls and handovers.
+
+### Changed
+- A heat notice comes at most once every 10 minutes, and the Fans page shows your limits.
+- In Curve mode, Auto now says that the points you drew are not used.
+
+### Fixed
+- A fan set to 100% by hand stays at 100%: the safety guard, game detection, Quiet's boost,
+  Zero RPM or a lost temperature no longer lower it.
+- After the safety guard cooled the PC down, Vento stayed in Auto. It now goes back to your
+  mode, and the Fans page says why a picked mode has to wait.
+- Graphics card fans that kept stopping and restarting at a low speed were not seen as stalled.
+- Without the guard, Quiet no longer stops the case fans.
+
 ## 1.10.0 — 2026-12-25
 
 Every fan can now be set on its own, and Auto runs on Vento's own curves.
