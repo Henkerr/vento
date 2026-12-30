@@ -6,6 +6,17 @@ Downloads for every release are on the [releases page](https://github.com/Henker
 
 ---
 
+## Unreleased
+
+### Changed
+- **Auto clears the heat out of the case.** When the CPU or the graphics card reaches 70 °C,
+  every fan on Auto goes to 100% at once. The fans then slow down step by step, and speed up
+  again if the temperature stops falling at 60 °C or above, or starts to rise.
+- Over a safety limit in Auto, the graphics card fan now stays at 100% too, instead of going
+  back to the card.
+
+---
+
 ## 1.13.0 — 2026-12-26
 
 Case fans sets them all, or every case fan has its own speed.

@@ -60,10 +60,13 @@ stream — so FPS works on any GPU without a vendor SDK.
   speed, boost temperatures, or curve points). Slider changes apply to the fans
   instantly; a Reset restores that mode's defaults. A live graph tracks CPU and case fan
   RPM over the last 10 minutes.
+- **Auto cooldown** — in Auto, when the CPU or the graphics card reaches 70 °C every fan goes
+  to 100%. The fans then slow down step by step, and speed up again if the temperature stops
+  falling at 60 °C or above, or starts to rise.
 - **Safety guard** — in any mode, if CPU/GPU exceeds a hard limit (default 85/83 °C) Vento
-  runs the CPU and case fans at full speed and leaves the graphics card fan to the card until
-  both have cooled down, then goes back to your mode. The Fans page says why a mode you
-  picked has to wait.
+  runs the CPU and case fans at full speed and leaves the graphics card fan to the card
+  (in Auto it runs at 100% too) until both have cooled down, then goes back to your mode.
+  The Fans page says why a mode you picked has to wait.
 - **100% means 100%** — a fan you set to 100% yourself (a fixed 100%, or a curve with every
   point at 100%) stays there: heat, a game, Zero RPM or a lost sensor never slow it down.
 

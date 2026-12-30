@@ -1000,6 +1000,46 @@ $script:fanLogic = {
         return @{ Kind = 'duty'; Duty = (Get-FanRound $st.HoldDuty); Unit = 'auto'; Slew = $false }
     }
 
+    # Auto cooldown: once the CPU or the card reaches FanAutoHot, every fan on
+    # Auto goes to 100% at once, whichever part got hot - the heat stays in
+    # the case until it is blown out. From there the shared level walks down
+    # instead of following the temperature. Every FanAutoStepMs:
+    #   still cooling (1 C or more down), or under FanAutoCool and not rising -> FanAutoDown points off
+    #   no longer cooling at FanAutoCool or above, or rising again            -> FanAutoUp points on
+    # The smart curve stays the lower limit; the level ends at FanAutoEnd.
+    # The CPU counts by a short mean (Ryzen Tctl jumps in single readings).
+    # In another mode the level only waits: a game's Performance run that ends
+    # in Auto walks down too. It is dropped after FanAutoForgetMs of cool.
+    $FanAutoHot = 70; $FanAutoCool = 60; $FanAutoStepMs = 10000
+    $FanAutoDown = 3; $FanAutoUp = 5; $FanAutoEnd = 35; $FanAutoForgetMs = 300000
+    $FanAuto = @{ Level = $null; Cpu = $null; Ref = $null; Ms = 0; ColdMs = 0 }
+    function Step-FanAutoCool($a, [bool]$auto, $cpuT, $gpuT, [int]$dtMs) {
+        $dt = [double][math]::Max(0, $dtMs)
+        if ($null -eq $cpuT) { $a.Cpu = $null }
+        elseif ($null -eq $a.Cpu) { $a.Cpu = [double]$cpuT }
+        else { $a.Cpu += ([double]$cpuT - $a.Cpu) * [math]::Min(1.0, $dt / 4000.0) }
+        $t = Get-FanTargetTemp 'case' $a.Cpu $gpuT
+        if ($null -eq $t) { return }   # no reading: keep the level
+        $t = [double]$t
+        if ($t -ge $FanAutoHot) { $a.Level = 100.0; $a.Ref = $t; $a.Ms = 0; $a.ColdMs = 0; return }
+        if ($null -eq $a.Level) { return }
+        if (-not $auto) {
+            $a.Ref = $t; $a.Ms = 0
+            if ($t -lt $FanAutoCool) { $a.ColdMs += $dt } else { $a.ColdMs = 0 }
+            if ($a.ColdMs -ge $FanAutoForgetMs) { $a.Level = $null }
+            return
+        }
+        $a.ColdMs = 0
+        if ($null -eq $a.Ref) { $a.Ref = $t }
+        $a.Ms += $dt
+        if ($a.Ms -lt $FanAutoStepMs) { return }
+        $diff = $t - $a.Ref
+        $a.Ref = $t; $a.Ms = 0
+        if ($diff -le -1 -or ($t -lt $FanAutoCool -and $diff -lt 1)) { $a.Level -= $FanAutoDown } else { $a.Level += $FanAutoUp }
+        $a.Level = [math]::Min(100.0, $a.Level)
+        if ($a.Level -le $FanAutoEnd) { $a.Level = $null }
+    }
+
     # Rate limit for curve-driven duty: at most 'rate' points per second.
     # dt is capped at 1 s so a late tick can never make a bigger jump.
     function Step-Slew([double]$cur, [double]$want, [double]$dtMs, [double]$rate) {
@@ -1350,6 +1390,9 @@ $script:fanLogic = {
     # others; the failures are thrown together at the end for the worker's log.
     function Invoke-FanApply($fanSt, [string]$mode, $s, $cpuT, $gpuT, [bool]$boost, [bool]$hold, [int]$dtMs, [int]$freshMs, [string[]]$keep = @()) {
         $errs = @()
+        # Auto is the person's mode (the guard runs 'auto' for every mode)
+        $isAuto = ($mode -eq 'auto' -and (-not $hold -or @($keep) -contains 'auto'))
+        Step-FanAutoCool $FanAuto $isAuto $cpuT $gpuT $dtMs
         foreach ($k in $FanTargets) {
             $st = $fanSt[$k]
             if ($null -eq $st -or $st.Ctls.Count -eq 0) { continue }
@@ -1363,6 +1406,7 @@ $script:fanLogic = {
                 }
                 $full = $false
                 foreach ($m in @($mode) + @($keep)) { if ($m -and (Test-FanFull $m $k $s)) { $full = $true } }
+                if ($hold -and $isAuto) { $full = $true }
                 if ($hold -and -not $full) {
                     # Too hot: the card takes its own fans back, the board fans
                     # run at 100%. Not the BIOS default for those: after a kill
@@ -1397,6 +1441,10 @@ $script:fanLogic = {
                 else { $st.Stopped = $false; $st.QSince = 1e9 }
                 $want = Get-FanDesired $mode $k $s $cpuT $gpuT $floor $st.Stopped $boost
                 if ($full) { $want = @{ Kind = 'duty'; Duty = 100; Unit = 'pct'; Slew = $false } }
+                elseif ($isAuto -and $null -ne $FanAuto.Level -and $want.Kind -ne 'hold' -and $FanAuto.Level -gt $want.Duty) {
+                    $st.Stopped = $false
+                    $want = @{ Kind = 'duty'; Duty = (Get-FanRound ([math]::Max($floor, $FanAuto.Level))); Unit = 'auto'; Slew = ($FanAuto.Level -lt 100) }
+                }
                 if ($want.Kind -ne 'hold') { $st.LostMs = 0 }
                 else {
                     $st.LostMs += [math]::Max(0, $dtMs)
@@ -6446,7 +6494,7 @@ function Update-GHeatHint($d) {
     (G 'FHeatHint').Visibility = $(if ($held) { 'Visible' } else { 'Collapsed' })
     if (-not $held) { return }
     $name = $(switch ($held) { 'quiet' { 'Quiet' } 'normal' { 'Normal' } 'performance' { 'Performance' } 'curve' { 'Curve' } default { 'Auto' } })
-    (G 'FHeatText').Text = $(if (Test-FanFull $held 'gpu' $script:settings) { 'Too hot: every fan runs at 100%.' } else { 'Too hot: CPU and case fans run at 100%, the graphics card runs its own fans.' })
+    (G 'FHeatText').Text = $(if ($held -eq 'auto' -or (Test-FanFull $held 'gpu' $script:settings)) { 'Too hot: every fan runs at 100%.' } else { 'Too hot: CPU and case fans run at 100%, the graphics card runs its own fans.' })
     (G 'FHeatSub').Text = '{0} comes back once it has cooled down. Your limits: CPU {1}{3}, graphics card {2}{3} (Settings > Safety limits).' -f $name, [int]$script:settings.cpuMaxTemp, [int]$script:settings.gpuMaxTemp, [string][char]0xB0
 }
 function Update-GlassFans([string]$mode) {
