@@ -1762,7 +1762,12 @@ $script:fanLogic = {
     }
     # Temperatures and every fan's speed on one line (once a minute).
     function Format-FanLogStatus($d, $fans) {
-        $p = @(('CPU {0}C' -f $d.CpuTemp), ('GPU {0}C' -f $d.GpuTemp))
+        $g = @()
+        if ($null -ne $d.GpuHot)   { $g += 'hot spot {0}C' -f $d.GpuHot }
+        if ($null -ne $d.GpuPower) { $g += '{0}W' -f [int]$d.GpuPower }
+        if ($null -ne $d.GpuClock) { $g += '{0}MHz' -f [int]$d.GpuClock }
+        if ($null -ne $d.GpuLoad)  { $g += '{0}%' -f [int]$d.GpuLoad }
+        $p = @(('CPU {0}C' -f $d.CpuTemp), ('GPU {0}C{1}' -f $d.GpuTemp, $(if ($g.Count) { ' ({0})' -f ($g -join ', ') } else { '' })))
         foreach ($k in $FanTargets) {
             $f = $fans[$k]
             if ($f -and $f.Available) { $p += '{0} {1} rpm @ {2}' -f $k, $f.Rpm, $(if ($null -ne $f.Duty) { "$($f.Duty)%" } else { 'hardware' }) }
@@ -1859,6 +1864,9 @@ function Get-DefaultSettings {
         osdCpu           = $true       # overlay metrics
         osdGpu           = $true
         osdGpuLoad       = $true
+        osdGpuHot        = $false      # hottest point of the graphics chip
+        osdGpuPower      = $false      # graphics card power (W)
+        osdGpuClock      = $false      # graphics chip clock (MHz)
         osdFps           = $false      # per-process frame rate (ETW)
         osdRam           = $false      # memory usage %
         osdFans          = $true
@@ -1868,6 +1876,9 @@ function Get-DefaultSettings {
         osdColCpu        = ''
         osdColGpu        = ''
         osdColLoad       = ''
+        osdColHot        = ''
+        osdColPower      = ''
+        osdColClock      = ''
         osdColRam        = ''
         osdColSsd        = ''
         osdColMb         = ''
@@ -1999,7 +2010,7 @@ function Import-Settings {
         foreach ($k in 'hkOsd','hkQuiet','hkNormal','hkPerf','hkAuto','hkProfile') { $s[$k] = [string]$s[$k] }
         $s.osdX             = [double](Limit $s.osdX -20000 20000)
         $s.osdY             = [double](Limit $s.osdY -20000 20000)
-        foreach ($k in 'osdCpu','osdGpu','osdGpuLoad','osdRam','osdFans','osdSsd','osdMb','osdFps') { $s[$k] = [bool]$s[$k] }
+        foreach ($k in 'osdCpu','osdGpu','osdGpuLoad','osdGpuHot','osdGpuPower','osdGpuClock','osdRam','osdFans','osdSsd','osdMb','osdFps') { $s[$k] = [bool]$s[$k] }
         $s.monSync          = [bool]$s.monSync
         $s.monNight         = [bool]$s.monNight
         $s.monAdvOpen       = [bool]$s.monAdvOpen
@@ -2129,7 +2140,7 @@ function Import-Settings {
         if ($v.Length -gt 24) { $v = $v.Substring(0, 24).Trim() }
         $s[$k[0]] = $(if ($v) { $v } else { $k[1] })
     }
-    foreach ($k in 'osdColFps','osdColCpu','osdColGpu','osdColLoad','osdColRam','osdColSsd','osdColMb','osdColFan','osdColPods') {
+    foreach ($k in 'osdColFps','osdColCpu','osdColGpu','osdColLoad','osdColHot','osdColPower','osdColClock','osdColRam','osdColSsd','osdColMb','osdColFan','osdColPods') {
         $v = [string]$s[$k]
         if ($v) { try { [void][System.Windows.Media.ColorConverter]::ConvertFromString($v) } catch { $v = '' } }
         $s[$k] = $v
@@ -2395,10 +2406,14 @@ $worker = {
             }
             if (-not $gpuHw) { $gpuHw = $gpuCands[0] }
         }
-        $gpuTemp = $null; $gpuFans = @()
+        $gpuTemp = $null; $gpuHot = $null; $gpuFans = @()
         if ($gpuHw) {
             $gpuTemp = $gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Temperature' -and $_.Name -eq 'GPU Core' } | Select-Object -First 1
             if (-not $gpuTemp) { $gpuTemp = $gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Temperature' } | Select-Object -First 1 }
+            # The hottest point of the chip, on cards that report one: shown
+            # next to the core, never used for the fans or the limits.
+            $gpuHot = $gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Temperature' -and $_.Name -eq 'GPU Hot Spot' } | Select-Object -First 1
+            if ($gpuHot -and $gpuHot -eq $gpuTemp) { $gpuHot = $null }   # no core sensor: it is the GPU reading already
             $gpuFans = @($gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Fan' } | Sort-Object Name)
             $sync.Data.GpuName = $gpuHw.Name
         }
@@ -2429,10 +2444,67 @@ $worker = {
         $sync.Data.GpuAmdControl = ($gpuAmd -and $gpuCtls.Count -gt 0)
         $sync.Data.GpuFanRefused = $false
         $sync.Data.GpuAmdUsed = ($gpuAmd -and $sync.Data.GpuFanControl)
-        $gpuLoad = $null
+        # First believable value from sensors in order of preference: a card
+        # can list one it never fills. 0 only when none of them reads more.
+        function Get-GpuReading($sensors, [double]$max) {
+            $zero = $null
+            foreach ($sn in $sensors) {
+                if ($null -eq $sn.Value) { continue }
+                $v = [double]$sn.Value
+                if ($v -gt 0 -and $v -le $max) { return $v }
+                if ($v -eq 0) { $zero = 0.0 }
+            }
+            return $zero
+        }
+        # Every temperature the card reports, for the list on the Home page;
+        # display only. NVIDIA cards hold more values than the library lists.
+        # Their order differs by card family, and NVIDIA documents none of
+        # them: only the ones known for that family get a name, the rest keep
+        # their number. Needs the library's own reader; without it, or on
+        # other cards, the list is what the library names.
+        function Get-GpuTempList($hw) {
+            $out = @()
+            try {
+                if ($hw.HardwareType.ToString() -eq 'GpuNvidia') {
+                    $bf = [Reflection.BindingFlags]'Instance,NonPublic,Public'
+                    $t = $hw.GetType()
+                    $mask = [uint32]$t.GetField('_thermalSensorsMask', $bf).GetValue($hw)
+                    if ($mask -gt 0) {
+                        $a = New-Object object[] 2; $a[0] = $mask
+                        $r = $t.GetMethod('GetThermalSensors', $bf).Invoke($hw, $a)
+                        $raw = $r.GetType().GetField('Temperatures', $bf).GetValue($r)
+                        $known = if ($hw.Name -match 'RTX 50\d\d') { @{ 1 = 'Core'; 2 = 'Memory' } }
+                                 elseif ($hw.Name -match 'RTX 40\d\d') { @{ 0 = 'Core'; 1 = 'Hot spot'; 7 = 'Memory' } }
+                                 else { @{ 0 = 'Core'; 1 = 'Hot spot'; 9 = 'Memory' } }
+                        for ($i = 0; $raw -and $i -lt $raw.Length; $i++) {
+                            if (-not ($mask -band ([uint32]1 -shl $i))) { continue }
+                            $v = Get-FanTempOk ($raw[$i] / 256.0)
+                            if ($null -eq $v) { continue }
+                            $out += , @{ Name = $(if ($known[$i]) { $known[$i] } else { 'Sensor {0}' -f ($i + 1) }); Value = $v }
+                        }
+                    }
+                }
+            } catch { $out = @() }
+            if ($out.Count -eq 0) {
+                foreach ($sn in @($hw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Temperature' })) {
+                    $v = Get-FanTempOk $sn.Value
+                    if ($null -ne $v) { $out += , @{ Name = ([string]$sn.Name -replace '^GPU ', ''); Value = $v } }
+                }
+            }
+            return , $out
+        }
+        $gpuLoad = $null; $gpuPowers = @(); $gpuClocks = @()
         if ($gpuHw) {
             $gpuLoad = $gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Load' -and $_.Name -eq 'GPU Core' } | Select-Object -First 1
             if (-not $gpuLoad) { $gpuLoad = $gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Load' } | Select-Object -First 1 }
+            # Power, the whole card first: 'GPU Total' is an Intel Arc card
+            # (its 'GPU Package' is the chip alone), 'GPU Package' NVIDIA and
+            # AMD, 'GPU PPT' and 'GPU Core' older AMD cards, 'GPU Power' Intel
+            # integrated. Power and clock are display only.
+            foreach ($n in 'GPU Total', 'GPU Package', 'GPU PPT', 'GPU Power', 'GPU Core') {
+                $gpuPowers += @($gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Power' -and $_.Name -eq $n })
+            }
+            $gpuClocks = @($gpuHw.Sensors | Where-Object { $_.SensorType.ToString() -eq 'Clock' -and $_.Name -eq 'GPU Core' })
         }
 
         # RAM usage % for the overlay. This LHM build splits memory into
@@ -2903,6 +2975,8 @@ $worker = {
                 $d.FanHeaders = $hdr
                 $d.CpuTemp = if ($cpuTemp) { Get-FanTempOk $cpuTemp.Value } else { $null }
                 $d.GpuTemp = if ($gpuTemp) { Get-FanTempOk $gpuTemp.Value } else { $null }
+                $d.GpuHot = if ($gpuHot) { Get-FanTempOk $gpuHot.Value } else { $null }
+                $d.GpuTemps = if ($gpuHw) { Get-GpuTempList $gpuHw } else { @() }
                 $d.GpuFan1 = if ($gpuFans.Count -ge 1 -and $null -ne $gpuFans[0].Value) { [int]$gpuFans[0].Value } else { $null }
                 $d.GpuFan2 = if ($gpuFans.Count -ge 2 -and $null -ne $gpuFans[1].Value) { [int]$gpuFans[1].Value } else { $null }
                 $d.RamLoad = if ($ramLoad -and $null -ne $ramLoad.Value) { [math]::Round($ramLoad.Value) } else { $null }
@@ -2945,6 +3019,10 @@ $worker = {
                 # sustained idle switches back to the previous mode.
                 $load = if ($gpuLoad -and $null -ne $gpuLoad.Value) { [double]$gpuLoad.Value } else { $null }
                 $d.GpuLoad = $load
+                $v = Get-GpuReading $gpuPowers 2000
+                $d.GpuPower = if ($null -ne $v) { [math]::Round($v, 1) } else { $null }
+                $v = Get-GpuReading $gpuClocks 10000
+                $d.GpuClock = if ($v -ge 1) { [int]$v } else { $null }
                 # Real elapsed time since the previous sensor pass: forced
                 # prompt passes (SettingsChanged, cooldown expiry) must not
                 # inflate the game-boost / cooldown accumulators.
@@ -4608,6 +4686,9 @@ $xaml = @'
                         <CheckBox x:Name="S_OsdCpu"  Style="{StaticResource SetCheck}" Content="CPU temperature" Width="220"/>
                         <CheckBox x:Name="S_OsdGpu"  Style="{StaticResource SetCheck}" Content="GPU temperature" Width="220"/>
                         <CheckBox x:Name="S_OsdLoad" Style="{StaticResource SetCheck}" Content="GPU load" Width="220"/>
+                        <CheckBox x:Name="S_OsdHot"  Style="{StaticResource SetCheck}" Content="GPU hot spot" Width="220"/>
+                        <CheckBox x:Name="S_OsdPower" Style="{StaticResource SetCheck}" Content="GPU power" Width="220"/>
+                        <CheckBox x:Name="S_OsdClock" Style="{StaticResource SetCheck}" Content="GPU clock" Width="220"/>
                         <CheckBox x:Name="S_OsdRam"  Style="{StaticResource SetCheck}" Content="RAM usage" Width="220"/>
                         <CheckBox x:Name="S_OsdFans" Style="{StaticResource SetCheck}" Content="Fan speeds (CPU + case)" Width="220"/>
                         <CheckBox x:Name="S_OsdSsd"  Style="{StaticResource SetCheck}" Content="SSD temperature" Width="220"/>
@@ -4620,6 +4701,9 @@ $xaml = @'
                         <Button x:Name="O_ColCpu"   Style="{StaticResource SegBtn}" Content="CPU"   MinWidth="58" Margin="0,2,4,2"/>
                         <Button x:Name="O_ColGpu"   Style="{StaticResource SegBtn}" Content="GPU"   MinWidth="58" Margin="0,2,4,2"/>
                         <Button x:Name="O_ColLoad"  Style="{StaticResource SegBtn}" Content="LOAD"  MinWidth="58" Margin="0,2,4,2"/>
+                        <Button x:Name="O_ColHot"   Style="{StaticResource SegBtn}" Content="HOT"   MinWidth="58" Margin="0,2,4,2"/>
+                        <Button x:Name="O_ColPower" Style="{StaticResource SegBtn}" Content="POWER" MinWidth="58" Margin="0,2,4,2"/>
+                        <Button x:Name="O_ColClock" Style="{StaticResource SegBtn}" Content="CLOCK" MinWidth="58" Margin="0,2,4,2"/>
                         <Button x:Name="O_ColRam"   Style="{StaticResource SegBtn}" Content="RAM"   MinWidth="58" Margin="0,2,4,2"/>
                         <Button x:Name="O_ColSsd"   Style="{StaticResource SegBtn}" Content="SSD"   MinWidth="58" Margin="0,2,4,2"/>
                         <Button x:Name="O_ColMb"    Style="{StaticResource SegBtn}" Content="BOARD" MinWidth="58" Margin="0,2,4,2"/>
@@ -5254,8 +5338,8 @@ foreach ($name in @(
     'OsdCornerShell','O_CorTL','O_CorTR','O_CorBL','O_CorBR',
     'S_OsdScale','V_OsdScale','S_OsdSecond','S_OsdCapSafe',
     'S_OsdOpacity','V_OsdOpacity','BtnOsdMove','BtnOsdResetPos','OsdPosNote',
-    'S_OsdFps','S_OsdCpu','S_OsdGpu','S_OsdLoad','S_OsdRam','S_OsdFans','S_OsdSsd','S_OsdMb','S_OsdPods',
-    'O_ColFps','O_ColCpu','O_ColGpu','O_ColLoad','O_ColRam','O_ColSsd','O_ColMb','O_ColFan','O_ColPods','O_ColReset',
+    'S_OsdFps','S_OsdCpu','S_OsdGpu','S_OsdLoad','S_OsdHot','S_OsdPower','S_OsdClock','S_OsdRam','S_OsdFans','S_OsdSsd','S_OsdMb','S_OsdPods',
+    'O_ColFps','O_ColCpu','O_ColGpu','O_ColLoad','O_ColHot','O_ColPower','O_ColClock','O_ColRam','O_ColSsd','O_ColMb','O_ColFan','O_ColPods','O_ColReset',
     'PodsOverlay','BtnPods','PodsCard','PodsHead','PodsEmpty','PodsEmptyText','PodsBody','PodsModelText',
     'PodsLVal','PodsLChg','PodsLBar','PodsRVal','PodsRChg','PodsRBar','PodsCVal','PodsCChg','PodsCBar',
     'PodsLRow','PodsRRow','PodsCRow','PodsForgetItem','PodsBackdrop','PodsDot',
@@ -5317,7 +5401,7 @@ Add-Type -Namespace VentoNative -Name Dwm -MemberDefinition @'
 '@
 
 $script:inv = [Globalization.CultureInfo]::InvariantCulture
-$script:dot = [char]0xB7
+$script:glassSep = [char]0xB7
 
 # Windows keeps eight shades of the accent; dark mode fills with Light 2 and
 # writes with Light 3. Read again whenever Windows says the color changed.
@@ -5667,7 +5751,7 @@ function Update-GlassHero($d) {
     $label = $(if ($hotName -eq 'BOARD') { 'Board' } else { $hotName })
     (G 'HeroLabel').Text = "$label temperature"
     (G 'HeroTemp').Text = '{0}' -f [int]$hotVal
-    $deg = [char]0xB0; $dot = $script:dot
+    $deg = [char]0xB0; $dot = $script:glassSep
     if ($margin -le -4) {
         (G 'HeroChipText').Text = "Comfortably under target $dot $([int](-$margin))$deg to spare"
         (G 'HomeStatus').Text = 'All quiet. Every sensor is comfortably under its target.'
@@ -5913,7 +5997,7 @@ function Add-DevHomeRow($host_, $d) {
     if ($d.Apple) {
         $p = $script:pods
         if ($p -and $p.Seen) {
-            $detail = 'Left {0} {1} Right {2}' -f $(if ($null -ne $p.L) { $p.L } else { '--' }), $script:dot, $(if ($null -ne $p.R) { $p.R } else { '--' })
+            $detail = 'Left {0} {1} Right {2}' -f $(if ($null -ne $p.L) { $p.L } else { '--' }), $script:glassSep, $(if ($null -ne $p.R) { $p.R } else { '--' })
             $buds = @(@($p.L, $p.R) | Where-Object { $null -ne $_ })
             $v = $(if ($buds.Count) { ($buds | Measure-Object -Minimum).Minimum } else { $null })
         } else { $detail = 'Waiting for battery' }
@@ -5983,7 +6067,7 @@ function Show-DevRows {
         $g = New-DevRow 62 '0'
         $sp = New-Object System.Windows.Controls.StackPanel; $sp.Margin = '16,0'; $sp.VerticalAlignment = 'Center'
         [void]$sp.Children.Add((New-DevText $d.Name 'Body'))
-        [void]$sp.Children.Add((New-DevText $(if ($null -eq $d.Battery) { "Bluetooth $($script:dot) doesn't share its battery with Windows" } else { "Bluetooth $($script:dot) connected" }) 'Caption'))
+        [void]$sp.Children.Add((New-DevText $(if ($null -eq $d.Battery) { "Bluetooth $($script:glassSep) doesn't share its battery with Windows" } else { "Bluetooth $($script:glassSep) connected" }) 'Caption'))
         [System.Windows.Controls.Grid]::SetColumn($sp, 1)
         $right = New-Object System.Windows.Controls.StackPanel; $right.Orientation = 'Horizontal'; $right.VerticalAlignment = 'Center'
         if ($null -ne $d.Battery) {
@@ -6010,7 +6094,7 @@ function Show-DevPods([bool]$animate) {
     $model = $(if ($p -and $script:podsModels.ContainsKey($p.Model)) { $script:podsModels[$p.Model] } else { $null })
     $bound = ([int]$script:settings.podsModel -ne 0)
     (G 'PodsForget').Visibility = $(if ($bound) { 'Visible' } else { 'Collapsed' })
-    (G 'PodSub').Text = $(if ($p -and $p.Seen) { $(if ($model) { "$model $($script:dot) Connected" } else { 'Connected' }) }
+    (G 'PodSub').Text = $(if ($p -and $p.Seen) { $(if ($model) { "$model $($script:glassSep) Connected" } else { 'Connected' }) }
                          elseif ($bound) { 'Waiting for a battery broadcast. Open the case near the PC or press Check now.' }
                          else { 'To read the battery, hold the AirPods next to the PC with the case open and press Check now.' })
     foreach ($t in @(@('L', 'L', 'ChgL'), @('R', 'R', 'ChgR'), @('C', 'Case', 'ChgCase'))) {
@@ -6099,6 +6183,53 @@ foreach ($pair in @(@('ChkManual', 0), @('Chk15', 15), @('Chk30', 30), @('Chk60'
     })
 }
 
+# Load, power and clock of the graphics card on one line: only what the card
+# reports, '' when that is nothing.
+function Format-GpuLine($d) {
+    $p = @()
+    if ($null -ne $d.GpuLoad)  { $p += '{0}%' -f [int]$d.GpuLoad }
+    if ($null -ne $d.GpuPower) { $p += '{0} W' -f [int]$d.GpuPower }
+    if ($null -ne $d.GpuClock) { $p += '{0} MHz' -f [int]$d.GpuClock }
+    return ($p -join " $($script:glassSep) ")
+}
+# Every temperature of the graphics card, one row each, in a list that opens
+# under the card's readings. The rows are built
+# again only when the set of names changes. Hidden when there is nothing but
+# core and hot spot: those are on the card above already.
+$script:gpuTempKey = ''
+$script:gpuTempCells = @()
+$script:gpuTempOpen = $false
+function Set-GpuTempFold([bool]$open) {
+    $script:gpuTempOpen = $open
+    (G 'GpuTempFold').Visibility = $(if ($open -and (G 'GpuTempMore').Visibility -eq 'Visible') { 'Visible' } else { 'Collapsed' })
+    (G 'GpuTempChev').Text = [string][char]$(if ($open) { 0xE70E } else { 0xE70D })
+}
+(G 'GpuTempMore').Add_Click({ Set-GpuTempFold (-not $script:gpuTempOpen) })
+function Update-GpuTemps($d) {
+    $list = @($d.GpuTemps | Where-Object { $_ })
+    $more = @($list | Where-Object { @('Core', 'Hot spot') -notcontains $_.Name }).Count -gt 0
+    (G 'GpuTempMore').Visibility = $(if ($more) { 'Visible' } else { 'Collapsed' })
+    Set-GpuTempFold $script:gpuTempOpen
+    if (-not $more) { return }
+    (G 'GpuTempCount').Text = 'All {0} sensors' -f $list.Count
+    $key = (@($list | ForEach-Object { $_.Name }) -join '|')
+    if ($key -ne $script:gpuTempKey) {
+        $script:gpuTempKey = $key
+        $script:gpuTempCells = @()
+        $host1 = G 'GpuTempList'
+        $host1.Children.Clear()
+        foreach ($t in $list) {
+            $cell = New-Object System.Windows.Controls.Grid; $cell.Margin = '0,3,0,3'
+            $n = New-Object System.Windows.Controls.TextBlock; $n.Text = [string]$t.Name; $n.Style = $script:app.FindResource('Caption'); $n.VerticalAlignment = 'Center'
+            $v = New-Object System.Windows.Controls.TextBlock; $v.Style = $script:app.FindResource('BodyStrong'); $v.HorizontalAlignment = 'Right'
+            [void]$cell.Children.Add($n); [void]$cell.Children.Add($v)
+            [void]$host1.Children.Add($cell)
+            $script:gpuTempCells += $v
+        }
+        (G 'GpuTempNote').Visibility = $(if ($key -match 'Sensor \d') { 'Visible' } else { 'Collapsed' })
+    }
+    for ($i = 0; $i -lt $list.Count; $i++) { $script:gpuTempCells[$i].Text = '{0}{1}' -f [int]$list[$i].Value, [char]0xB0 }
+}
 $script:glassDevKey = $null
 function Update-Glass($d) {
     if (-not $d -or -not $script:shell.IsVisible) { return }
@@ -6107,6 +6238,12 @@ function Update-Glass($d) {
         foreach ($s in @(@('TCpu', $d.CpuTemp), @('TGpu', $d.GpuTemp), @('TSsd', $d.SsdTemp))) {
             (G $s[0]).Text = $(if ($null -ne $s[1]) { '{0}{1}' -f [int]$s[1], $deg } else { '--' })
         }
+        (G 'THot').Visibility = $(if ($null -ne $d.GpuHot) { 'Visible' } else { 'Collapsed' })
+        if ($null -ne $d.GpuHot) { (G 'THot').Text = 'Hot spot {0}{1}' -f [int]$d.GpuHot, $deg }
+        $line = Format-GpuLine $d
+        (G 'TGpuLine').Visibility = $(if ($line) { 'Visible' } else { 'Collapsed' })
+        (G 'TGpuLine').Text = $line
+        Update-GpuTemps $d
         if ($null -ne $d.CpuName) { Set-ModelLabel (G 'NCpu') $d.CpuName }
         if ($null -ne $d.GpuName) { Set-ModelLabel (G 'NGpu') $d.GpuName }
         if ($null -ne $d.SsdName) { Set-ModelLabel (G 'NSsd') $d.SsdName }
@@ -7511,7 +7648,7 @@ function New-GMonCard([int]$idx, $m) {
     if ([int]$m.MapW -gt 0) { $info += '{0} x {1}' -f [int]$m.MapW, [int]$m.MapH }
     if ($null -ne $m.Hz) { $info += '{0} Hz' -f ([double]$m.Hz).ToString('0.#', [cultureinfo]::InvariantCulture) }
     if ($null -ne $m.InCur -and $script:inputNames.ContainsKey([int]$m.InCur)) { $info += $script:inputNames[[int]$m.InCur] }
-    $c.FindName('MInfo').Text = $info -join " $($script:dot) "
+    $c.FindName('MInfo').Text = $info -join " $($script:glassSep) "
     if (-not $m.Ok) { $c.FindName('MBody').Visibility = 'Collapsed'; $c.FindName('MErr').Visibility = 'Visible'; return $c }
     $b = $c.FindName('MB'); $b.Maximum = [double][math]::Max(1, [int]$m.BriMax); $b.Value = [double][int]$m.BriCur; $b.Tag = $idx
     $c.FindName('MBV').Text = '{0}' -f [int]$m.BriCur
@@ -7721,7 +7858,7 @@ function Show-GlassDisplays {
     (G 'DispStatus').Text = $(if (-not $script:psDdc) { 'DDC/CI is unavailable on this PC' }
                               elseif ($sync.Ddc.Busy) { 'Reading monitors...' }
                               elseif ($mons.Count -eq 0) { 'No DDC/CI display found' }
-                              else { '{0} {1} {2} DDC/CI live' -f $mons.Count, $(if ($mons.Count -eq 1) { 'display' } else { 'displays' }), $script:dot })
+                              else { '{0} {1} {2} DDC/CI live' -f $mons.Count, $(if ($mons.Count -eq 1) { 'display' } else { 'displays' }), $script:glassSep })
     $script:gDispLoading = $true
     try {
         $h = G 'MonHost'; $h.Children.Clear()
@@ -7792,6 +7929,7 @@ function Step-GNight([string]$key, [int]$delta) {
 # game screen right away. The preview card mirrors the chosen theme, metrics
 # and per-metric colors with live values.
 $script:gOsdNames = @{ fps = 'FPS'; cpu = 'CPU temperature'; gpu = 'GPU temperature'; load = 'GPU load'; ram = 'Memory'
+                       hot = 'GPU hot spot'; power = 'GPU power'; clock = 'GPU clock'
                        ssd = 'SSD temperature'; mb = 'Board temperature'; fan = 'Fan speed'; pods = 'AirPods battery' }
 $script:gOsdCornerNames = @{ tl = 'Top left'; tr = 'Top right'; bl = 'Bottom left'; br = 'Bottom right' }
 $script:gOsdSwatches = @('#6FB1FF', '#7CF29B', '#FFB25C', '#FF6B7E', '#B18CFF', '#6FE0FF', '#FF6FD8', '#F2F4F7')
@@ -7810,7 +7948,7 @@ function Update-GOsdTheme {
     }
 }
 function Get-GOsdValues {
-    $d = $sync.Data; $deg = [char]0xB0; $mid = $script:dot
+    $d = $sync.Data; $deg = [char]0xB0; $mid = $script:glassSep
     if (-not $d) { return @{} }
     $f = { param($v, $u) if ($null -ne $v) { '{0}{1}' -f [int]$v, $u } else { '--' } }
     $fps = '--'
@@ -7818,6 +7956,7 @@ function Get-GOsdValues {
     $pd = $script:pods
     @{
         fps = $fps; cpu = (& $f $d.CpuTemp $deg); gpu = (& $f $d.GpuTemp $deg); load = (& $f $d.GpuLoad '%')
+        hot = (& $f $d.GpuHot $deg); power = (& $f $d.GpuPower ' W'); clock = (& $f $d.GpuClock ' MHz')
         ram = $(if ($null -ne $d.RamLoad -and $null -ne $d.RamTemp) { '{0}% {1} {2}{3}' -f [int]$d.RamLoad, $mid, [int]$d.RamTemp, $deg } else { & $f $d.RamLoad '%' })
         ssd = (& $f $d.SsdTemp $deg); mb = (& $f $d.MbTemp $deg)
         fan = '{0} {1} {2}' -f $(if ($null -ne $d.CpuFan) { $d.CpuFan } else { '--' }), $mid, $(if ($null -ne $d.CaseFan) { $d.CaseFan } else { '--' })
@@ -10693,9 +10832,11 @@ $script:osdLayoutPick = 'blade'
 $script:osdThemePick  = 'sirocco'
 $script:osdColorStage = @{}      # metric color overrides staged while the panel is open
 $script:osdCheckMap = @(@('S_OsdFps','osdFps'), @('S_OsdCpu','osdCpu'), @('S_OsdGpu','osdGpu'), @('S_OsdLoad','osdGpuLoad'),
+                        @('S_OsdHot','osdGpuHot'), @('S_OsdPower','osdGpuPower'), @('S_OsdClock','osdGpuClock'),
                         @('S_OsdRam','osdRam'),
                         @('S_OsdFans','osdFans'), @('S_OsdSsd','osdSsd'), @('S_OsdMb','osdMb'), @('S_OsdPods','osdPods'))
 $script:osdColBtnMap = @(@('O_ColFps','osdColFps'), @('O_ColCpu','osdColCpu'), @('O_ColGpu','osdColGpu'), @('O_ColLoad','osdColLoad'),
+                         @('O_ColHot','osdColHot'), @('O_ColPower','osdColPower'), @('O_ColClock','osdColClock'),
                          @('O_ColRam','osdColRam'), @('O_ColSsd','osdColSsd'), @('O_ColMb','osdColMb'),
                          @('O_ColFan','osdColFan'), @('O_ColPods','osdColPods'))
 
@@ -10765,6 +10906,7 @@ function Update-OsdPreview {
         $script:osdState = 'cool'
         Build-OsdContent
         $sample = @{ cpu = "62$($script:deg)"; gpu = "71$($script:deg)"; load = '98%'; ram = '54%'
+                     hot = "82$($script:deg)"; power = '190 W'; clock = '1950 MHz'
                      ssd = "48$($script:deg)"; mb = "46$($script:deg)"; fan = "842 $($script:mid) 615"
                      fps = '144'; pods = "100$($script:mid)90$($script:mid)30" }
         foreach ($id in @($script:osdVals.Keys)) { $script:osdVals[$id].Text = $sample[$id] }
@@ -13764,6 +13906,9 @@ $script:osdMetricDef = @(
     @{ Id = 'cpu';  Key = 'osdCpu';     Col = 'osdColCpu';  Lab = 'CPU' },
     @{ Id = 'gpu';  Key = 'osdGpu';     Col = 'osdColGpu';  Lab = 'GPU' },
     @{ Id = 'load'; Key = 'osdGpuLoad'; Col = 'osdColLoad'; Lab = 'LOAD' },
+    @{ Id = 'hot';  Key = 'osdGpuHot';  Col = 'osdColHot';  Lab = 'HOT' },
+    @{ Id = 'power'; Key = 'osdGpuPower'; Col = 'osdColPower'; Lab = 'POWER' },
+    @{ Id = 'clock'; Key = 'osdGpuClock'; Col = 'osdColClock'; Lab = 'CLOCK' },
     @{ Id = 'ram';  Key = 'osdRam';     Col = 'osdColRam';  Lab = 'RAM' },
     @{ Id = 'ssd';  Key = 'osdSsd';     Col = 'osdColSsd';  Lab = 'SSD' },
     @{ Id = 'mb';   Key = 'osdMb';      Col = 'osdColMb';   Lab = 'BOARD' },
@@ -14366,7 +14511,8 @@ function Get-VentoApiState {
         mode = [string]$d.ActiveMode; heldMode = [string]$d.HeldMode; userMode = [string]$script:settings.lastMode
         boost = [bool]$d.BoostActive; game = [bool]$d.GameDetected; warning = [string]$d.Warning
         cpu = [ordered]@{ name = [string]$d.CpuName; temp = $d.CpuTemp; fan = $d.CpuFan }
-        gpu = [ordered]@{ name = [string]$d.GpuName; temp = $d.GpuTemp; load = $d.GpuLoad; fan1 = $d.GpuFan1; fan2 = $d.GpuFan2 }
+        gpu = [ordered]@{ name = [string]$d.GpuName; temp = $d.GpuTemp; hotSpot = $d.GpuHot; load = $d.GpuLoad; power = $d.GpuPower; clock = $d.GpuClock; fan1 = $d.GpuFan1; fan2 = $d.GpuFan2
+                                temps = @($d.GpuTemps | Where-Object { $_ } | ForEach-Object { [ordered]@{ name = [string]$_.Name; temp = $_.Value } }) }
         ssd = [ordered]@{ name = [string]$d.SsdName; temp = $d.SsdTemp }
         board = [ordered]@{ name = [string]$d.MbName; temp = $d.MbTemp }
         ram = [ordered]@{ load = $d.RamLoad; temp = $d.RamTemp }
@@ -15107,6 +15253,9 @@ $script:timer.Add_Tick({
                 cpu  = $(if ($null -ne $d.CpuTemp) { '{0}{1}' -f [int]$d.CpuTemp, $script:deg } else { '--' })
                 gpu  = $(if ($null -ne $d.GpuTemp) { '{0}{1}' -f [int]$d.GpuTemp, $script:deg } else { '--' })
                 load = $(if ($null -ne $d.GpuLoad) { '{0}%' -f [int]$d.GpuLoad } else { '--' })
+                hot  = $(if ($null -ne $d.GpuHot) { '{0}{1}' -f [int]$d.GpuHot, $script:deg } else { '--' })
+                power = $(if ($null -ne $d.GpuPower) { '{0} W' -f [int]$d.GpuPower } else { '--' })
+                clock = $(if ($null -ne $d.GpuClock) { '{0} MHz' -f [int]$d.GpuClock } else { '--' })
                 ram  = $(if ($null -ne $d.RamLoad -and $null -ne $d.RamTemp) { '{0}% {1} {2}{3}' -f [int]$d.RamLoad, $script:mid, [int]$d.RamTemp, $script:deg }
                          elseif ($null -ne $d.RamLoad) { '{0}%' -f [int]$d.RamLoad } else { '--' })
                 ssd  = $(if ($null -ne $d.SsdTemp) { '{0}{1}' -f [int]$d.SsdTemp, $script:deg } else { '--' })
@@ -15176,6 +15325,7 @@ $script:timer.Add_Tick({
     $tip = 'Vento'
     if ($null -ne $d.CpuTemp) { $tip += ('  CPU {0}{1}C' -f [int]$d.CpuTemp, $script:deg) }
     if ($null -ne $d.GpuTemp) { $tip += ('  GPU {0}{1}C' -f [int]$d.GpuTemp, $script:deg) }
+    if ($null -ne $d.GpuTemp -and $null -ne $d.GpuHot) { $tip += (' (hot spot {0}{1}C)' -f [int]$d.GpuHot, $script:deg) }
     if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
     $script:notify.Text = $tip
 })

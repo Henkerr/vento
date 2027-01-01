@@ -30,6 +30,11 @@ stream — so FPS works on any GPU without a vendor SDK.
 
 - **Live dashboard** — CPU, GPU, SSD (hottest drive) and motherboard temperatures with
   color-coded bars and 10-minute history sparklines, plus CPU / case / GPU fan RPM.
+- **GPU hot spot** — the hottest point of the graphics chip next to its normal temperature, on
+  cards that report it. The fans and limits keep following the normal one.
+- **All GPU temperatures** — every temperature the graphics card reports, in a list that
+  opens under GPU on the Home page. NVIDIA does not document them all, so the unknown ones are numbered.
+- **GPU load, power and clock** — on one line under the graphics card, on cards that report them.
 - **Five modes** — Quiet, Normal, Performance, Curve (your own curve over 40/55/70/80 °C
   points), Auto (Vento's built-in curves). Switchable from the window or the tray; the last
   mode is restored at launch, and re-applied automatically after the PC wakes from sleep.
@@ -75,8 +80,9 @@ stream — so FPS works on any GPU without a vendor SDK.
 - **A click-through, always-on-top readout** with seven layouts (Blade, Strip, Hero, Pills,
   Ghost, Micro, Thermo Edge) and six themes that walk their own cool/warm/hot accents with
   the thermal state, plus per-metric custom colors.
-- **Metrics** — real per-game **FPS**, CPU/GPU/SSD/board temperatures, GPU load, RAM usage
-  (and temperature on modules that report one), fan speeds. Toggle any of them.
+- **Metrics** — real per-game **FPS**, CPU/GPU/SSD/board temperatures, GPU load, GPU hot
+  spot, power and clock, RAM usage (and temperature on modules that report one), fan speeds.
+  Toggle any of them.
 - **FPS the way PresentMon does it** — a live ETW trace of the present stream, counted per
   process, so it works on any GPU with no bundled tools; it follows the focused game (or
   the busiest thing presenting behind a borderless overlay) and never counts Vento itself.

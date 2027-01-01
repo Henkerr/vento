@@ -8,12 +8,26 @@ Downloads for every release are on the [releases page](https://github.com/Henker
 
 ## Unreleased
 
+### Added
+- **Hot spot of the graphics card.** Cards that report their hottest point show it under GPU on
+  the Home page, and in the tray tooltip, `vento.log` and the local API. (#2)
+- **Power and clock of the graphics card.** Under GPU on the Home page, next to its load, and in
+  `vento.log` and the local API. Only what the card reports is shown.
+- **Hot spot, power and clock in the game overlay.** Switch them on under Overlay > What it shows.
+  They are off until you do.
+- **Every temperature of the graphics card.** Click All sensors under GPU on the Home page
+  and a list opens with each one the card reports. Also in the local API. The ones NVIDIA does not name are numbered.
+
 ### Changed
 - **Auto clears the heat out of the case.** When the CPU or the graphics card reaches 70 °C,
   every fan on Auto goes to 100% at once. The fans then slow down step by step, and speed up
   again if the temperature stops falling at 60 °C or above, or starts to rise.
 - Over a safety limit in Auto, the graphics card fan now stays at 100% too, instead of going
   back to the card.
+
+### Fixed
+- The line under the big temperature on the Home page no longer shows a piece of code in place of
+  its dot.
 
 ---
 

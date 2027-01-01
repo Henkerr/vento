@@ -301,12 +301,30 @@
                     </Grid>
                     <Grid Margin="0,10,0,0">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="36"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                       <Border Style="{StaticResource IconTile}"><TextBlock Text="&#xF211;" Style="{StaticResource Glyph}" HorizontalAlignment="Center"/></Border>
                       <StackPanel Grid.Column="1" Margin="12,0,8,0" VerticalAlignment="Center">
                         <TextBlock Text="GPU" Style="{StaticResource BodyStrong}" FontSize="13"/>
                         <TextBlock x:Name="NGpu" Text="GPU" Style="{StaticResource Caption}"/>
                       </StackPanel>
                       <TextBlock Grid.Column="2" x:Name="TGpu" Text="54&#xB0;" Style="{StaticResource Metric}" VerticalAlignment="Center"/>
+                      <!-- under the name and the number, so the readings get the whole width -->
+                      <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Margin="12,0,0,0">
+                        <TextBlock x:Name="THot" Text="" Style="{StaticResource Caption}" Visibility="Collapsed" ToolTip="The hottest point of the graphics chip. It runs warmer than the GPU reading beside it."/>
+                        <TextBlock x:Name="TGpuLine" Text="" TextWrapping="Wrap" Style="{StaticResource Caption}" Visibility="Collapsed" ToolTip="Load, power and clock of the graphics card."/>
+                        <!-- opens the list of every temperature the card reports -->
+                        <Button x:Name="GpuTempMore" Style="{StaticResource LinkButton}" HorizontalAlignment="Left" Margin="-8,0,0,0" Visibility="Collapsed">
+                          <StackPanel Orientation="Horizontal">
+                            <TextBlock x:Name="GpuTempCount" Text="All sensors" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="GpuTempChev" Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9" Margin="6,1,0,0" VerticalAlignment="Center"/>
+                          </StackPanel>
+                        </Button>
+                      </StackPanel>
+                      <!-- filled by Update-GpuTemps -->
+                      <StackPanel x:Name="GpuTempFold" Grid.Row="2" Grid.ColumnSpan="3" Margin="48,4,0,4" Visibility="Collapsed">
+                        <StackPanel x:Name="GpuTempList"/>
+                        <TextBlock x:Name="GpuTempNote" Text="The card does not say what the numbered sensors measure. Some can repeat another one." TextWrapping="Wrap" Style="{StaticResource CaptionTertiary}" Margin="0,6,0,0" Visibility="Collapsed"/>
+                      </StackPanel>
                     </Grid>
                     <Grid Margin="0,10,0,0">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="36"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
